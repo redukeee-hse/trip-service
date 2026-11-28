@@ -66,15 +66,11 @@ func (p *Pool) Run(ctx context.Context) {
 
 func (p *Pool) worker(ctx context.Context) {
 	for {
-		select {
-		case <-ctx.Done():
+		t, ok := p.queue.Take(ctx)
+		if !ok {
 			return
-		case t, ok := <-p.queue.tasks:
-			if !ok {
-				return
-			}
-			p.handle(ctx, t)
 		}
+		p.handle(ctx, t)
 	}
 }
 
@@ -88,12 +84,6 @@ func (p *Pool) handle(ctx context.Context, t Task) {
 		trace.WithAttributes(attribute.String("trip.id", id.String())))
 	defer span.End()
 
-	// Координата пришла, пока задача ждала в очереди.
-	if !p.queue.isPending(id) {
-		p.metrics.Request(ctx, string(ResultCancelled), 0)
-		span.SetAttributes(attribute.String("result", string(ResultCancelled)))
-		return
-	}
 	// После вызова, а не до: пока идёт вызов, сканер не поставит поездку снова.
 	defer p.queue.done(id)
 

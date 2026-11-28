@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/redukeee-hse/avitoService/internal/domain/trip"
 	"github.com/redukeee-hse/avitoService/internal/worker/positions"
@@ -82,3 +84,5 @@ func (m *fakeMetrics) max() int {
 	defer m.mu.Unlock()
 	return m.maxBusy
 }
+
+func noopTracer() trace.Tracer { return noop.NewTracerProvider().Tracer("") }

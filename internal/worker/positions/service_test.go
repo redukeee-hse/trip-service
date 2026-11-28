@@ -93,7 +93,7 @@ func TestService_StopDrainsQueue(t *testing.T) {
 	if !env.ticker.isStopped() {
 		t.Error("тикер сканера не остановлен")
 	}
-	if got := env.queue.Enqueue(task()); got != positions.Dropped {
+	if got, _ := env.queue.Enqueue(task()); got != positions.Dropped {
 		t.Errorf("Enqueue после Stop = %q, want dropped: очередь должна быть закрыта", got)
 	}
 }

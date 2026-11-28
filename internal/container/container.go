@@ -98,6 +98,9 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 
 	// worker: очередь нужна ручке координат, поэтому создаётся раньше usecase.
 	queue := positions.NewQueue(cfg.Positions.QueueSize)
+	queue.OnCancel(func() {
+		positionMetrics.Request(context.Background(), string(positions.ResultCancelled), 0)
+	})
 	if err := telemetry.RegisterQueueSize(providers.Meter, queue.Len); err != nil {
 		pool.Close()
 		return nil, err

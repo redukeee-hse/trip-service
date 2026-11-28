@@ -14,7 +14,10 @@ import (
 func enqueue(t *testing.T, q *positions.Queue, tk positions.Task) positions.EnqueueResult {
 	t.Helper()
 	res := make(chan positions.EnqueueResult, 1)
-	go func() { res <- q.Enqueue(tk) }()
+	go func() {
+		r, _ := q.Enqueue(tk)
+		res <- r
+	}()
 	select {
 	case r := <-res:
 		return r

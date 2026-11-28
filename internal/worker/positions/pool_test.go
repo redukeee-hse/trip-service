@@ -89,10 +89,12 @@ func TestPool_CancelledTaskSkipped(t *testing.T) {
 	t.Parallel()
 
 	q := positions.NewQueue(10)
+	var cancelledCount int
+	q.OnCancel(func() { cancelledCount++ })
 	cancelled, kept := task(), task()
 	q.Enqueue(cancelled)
 	q.Enqueue(kept)
-	q.Cancel(cancelled.Trip.ID) // хендлер координат
+	q.Cancel(cancelled.Trip.ID) // хендлер координат: задача честно удалена из очереди
 	q.Close()
 
 	p := &fakePusher{}
@@ -102,8 +104,8 @@ func TestPool_CancelledTaskSkipped(t *testing.T) {
 	if got := p.called(); !slices.Equal(got, []uuid.UUID{kept.Trip.ID}) {
 		t.Errorf("опрошены %v, want только %s", got, kept.Trip.ID)
 	}
-	if m.count(positions.ResultCancelled) != 1 || m.count(positions.ResultSuccess) != 1 {
-		t.Errorf("метрики %v, want cancelled=1 success=1", m.results)
+	if cancelledCount != 1 || m.count(positions.ResultSuccess) != 1 {
+		t.Errorf("cancelled=%d, success=%d; want по 1", cancelledCount, m.count(positions.ResultSuccess))
 	}
 }
 
@@ -112,7 +114,7 @@ func TestPool_ErrorDoesNotStopWorker(t *testing.T) {
 	t.Parallel()
 
 	q := positions.NewQueue(10)
-	failing, next := task(), task()
+	failing, next := at(0), at(time.Minute) // failing молчит дольше — берётся первой
 	q.Enqueue(failing)
 	q.Enqueue(next)
 	q.Close()
@@ -152,7 +154,7 @@ func TestPool_TripBusyWhileProcessing(t *testing.T) {
 	wait := startPool(t, context.Background(), newPool(q, p, 1, newFakeMetrics()))
 
 	<-inCall
-	if got := q.Enqueue(a); got != positions.Duplicate {
+	if got, _ := q.Enqueue(a); got != positions.Duplicate {
 		t.Errorf("постановка во время вызова = %q, want duplicate", got)
 	}
 	close(release)

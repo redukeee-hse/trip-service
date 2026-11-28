@@ -95,7 +95,13 @@ func (s *Scanner) scan(ctx context.Context) {
 		rowsRead += len(batch)
 
 		for _, tr := range batch {
-			res := s.queue.Enqueue(Task{Trip: tr, Origin: origin})
+			res, evicted := s.queue.Enqueue(Task{Trip: tr, Origin: origin})
+			if evicted != nil {
+				// Место заняла поездка, которая молчит дольше; вытесненная — dropped.
+				s.metrics.StaleCheck(ctx, string(Dropped))
+				s.log.WarnContext(ctx, "position request evicted by an older trip",
+					slog.String("trip_id", evicted.Trip.ID.String()))
+			}
 			s.metrics.StaleCheck(ctx, string(res))
 			if res == Dropped {
 				s.log.WarnContext(ctx, "position request dropped: queue is full",
