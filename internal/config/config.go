@@ -20,6 +20,8 @@ type Config struct {
 	PingTimeout       time.Duration
 	DB                DBConfig
 	Telemetry         TelemetryConfig
+	Push              PushConfig
+	Positions         PositionsConfig
 }
 
 type DBConfig struct {
@@ -140,6 +142,16 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 
+	push, err := loadPush()
+	if err != nil {
+		return Config{}, err
+	}
+
+	positions, err := loadPositions()
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		Addr:              addr,
 		LogLvl:            logLvl,
@@ -150,6 +162,8 @@ func LoadConfig() (Config, error) {
 		IdleTimeout:       idleTimeout,
 		PingTimeout:       pingTimeout,
 		Telemetry:         telemetry,
+		Push:              push,
+		Positions:         positions,
 		DB: DBConfig{
 			URL:             url,
 			MaxConns:        maxConns,
