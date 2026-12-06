@@ -33,8 +33,9 @@ type pushRequest struct {
 }
 
 type Client struct {
-	baseURL string
-	http    *http.Client
+	baseURL   string
+	http      *http.Client
+	transport *http.Transport
 }
 
 // New создаёт клиент со своим http.Client: у http.DefaultClient нет таймаута.
@@ -44,7 +45,8 @@ func New(baseURL string, timeout time.Duration, tp trace.TracerProvider, prop pr
 	if !ok {
 		base = &http.Transport{}
 	}
-	transport := otelhttp.NewTransport(base.Clone(),
+	transport := base.Clone()
+	tracedTransport := otelhttp.NewTransport(transport,
 		otelhttp.WithTracerProvider(tp),
 		otelhttp.WithPropagators(prop),
 		// Длительность пишем своей метрикой tripgo.position_requests.duration.
@@ -54,8 +56,9 @@ func New(baseURL string, timeout time.Duration, tp trace.TracerProvider, prop pr
 		}),
 	)
 	return &Client{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		http:    &http.Client{Timeout: timeout, Transport: transport},
+		baseURL:   strings.TrimRight(baseURL, "/"),
+		http:      &http.Client{Timeout: timeout, Transport: tracedTransport},
+		transport: transport,
 	}
 }
 
@@ -101,5 +104,5 @@ func (c *Client) RequestPosition(ctx context.Context, tripID, driverID uuid.UUID
 
 // Close закрывает простаивающие соединения. Вызывается после остановки воркеров.
 func (c *Client) Close() {
-	c.http.CloseIdleConnections()
+	c.transport.CloseIdleConnections()
 }

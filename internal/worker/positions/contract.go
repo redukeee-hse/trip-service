@@ -13,13 +13,17 @@ type pusher interface {
 	RequestPosition(ctx context.Context, tripID, driverID uuid.UUID) error
 }
 
+type staleChecker interface {
+	StillStale(ctx context.Context, candidate trip.StaleTrip, before time.Time) (bool, error)
+}
+
 // Result — значения лейбла result метрики tripgo.position_requests.
 type Result string
 
 const (
 	ResultSuccess   Result = "success"
 	ResultError     Result = "error"
-	ResultCancelled Result = "cancelled" // координата пришла, пока задача ждала в очереди
+	ResultCancelled Result = "cancelled" // поездка больше не требует опроса
 )
 
 // result — строка, чтобы infra/telemetry не импортировал этот пакет.

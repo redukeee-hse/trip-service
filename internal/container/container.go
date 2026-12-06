@@ -97,7 +97,7 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 	}
 
 	// worker: очередь нужна ручке координат, поэтому создаётся раньше usecase.
-	queue := positions.NewQueue(cfg.Positions.QueueSize)
+	queue := positions.NewQueue(cfg.Positions.QueueSize, cfg.Positions.CheckInterval, time.Now)
 	queue.OnCancel(func() {
 		positionMetrics.Request(context.Background(), string(positions.ResultCancelled), 0)
 	})
@@ -114,8 +114,11 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 			BatchSize:  uint64(cfg.Positions.ScanBatchSize), //nolint:gosec // > 0, проверено в config
 		}, positions.NewTimeTicker, time.Now, tracer, positionMetrics, logger),
 		queue,
-		positions.NewPool(queue, pushClient, cfg.Positions.Workers, cfg.Push.RequestTimeout,
-			positionMetrics, tracer, logger, time.Now),
+		positions.NewPool(queue, trips, pushClient, positions.PoolConfig{
+			Workers:        cfg.Positions.Workers,
+			RequestTimeout: cfg.Push.RequestTimeout,
+			StaleAfter:     cfg.Positions.StaleAfter,
+		}, positionMetrics, tracer, logger, time.Now),
 	)
 
 	// usecase: один *triprepo.Repository реализует все узкие интерфейсы,

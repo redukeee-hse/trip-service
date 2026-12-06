@@ -14,6 +14,25 @@ import (
 // иначе индекс не применится.
 const lastSeenExpr = "COALESCE(last_position_at, started_at)"
 
+// StillStale перепроверяет кандидата после ожидания в очереди.
+func (r *Repository) StillStale(ctx context.Context, candidate trip.StaleTrip, before time.Time) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, r.queryTimeout)
+	defer cancel()
+
+	query, args, err := r.sb.Select("1").From("trips").
+		Where(sq.Eq{"id": candidate.ID, colStatus: trip.StatusActive, lastSeenExpr: candidate.LastSeenAt}).
+		Where(sq.Lt{lastSeenExpr: before}).
+		Prefix("SELECT EXISTS (").Suffix(")").ToSql()
+	if err != nil {
+		return false, fmt.Errorf("build stale trip check: %w", err)
+	}
+	var stale bool
+	if err := r.db.Executor(ctx).QueryRow(ctx, query, args...).Scan(&stale); err != nil {
+		return false, fmt.Errorf("check stale trip: %w", err)
+	}
+	return stale, nil
+}
+
 // ListStale возвращает порцию молчащих поездок, самые давние первыми.
 // after == nil — первая порция, иначе продолжение строго после after.
 func (r *Repository) ListStale(ctx context.Context, before time.Time, after *trip.StaleCursor, limit uint64) ([]trip.StaleTrip, error) {

@@ -1,12 +1,25 @@
 package positions_test
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/redukeee-hse/avitoService/internal/worker/positions"
 )
+
+func TestQueue_TakeLeavesTaskOnCancel(t *testing.T) {
+	t.Parallel()
+	q := positions.NewQueue(1, 0, time.Now)
+	q.Enqueue(task())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, ok := q.Take(ctx); ok || q.Len() != 1 {
+		t.Fatalf("Take with cancelled context: ok=%v, queue length=%d", ok, q.Len())
+	}
+}
 
 // enqueue вызывает Enqueue и падает, если тот заблокировался: сканер не
 // имеет права ждать на записи в очередь (ЛР3 п. 5.3). time.After здесь —
@@ -31,7 +44,7 @@ func enqueue(t *testing.T, q *positions.Queue, tk positions.Task) positions.Enqu
 func TestQueue_Duplicate(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(10)
+	q := positions.NewQueue(10, 0, time.Now)
 	a := task()
 
 	if got := enqueue(t, q, a); got != positions.Queued {
@@ -52,7 +65,7 @@ func TestQueue_Duplicate(t *testing.T) {
 func TestQueue_OverflowDrops(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(2)
+	q := positions.NewQueue(2, 0, time.Now)
 	enqueue(t, q, task())
 	enqueue(t, q, task())
 
@@ -62,7 +75,7 @@ func TestQueue_OverflowDrops(t *testing.T) {
 	}
 	// Дропнутая поездка не должна застрять в «сейчас в очереди»: иначе
 	// на следующих тиках она вечно будет duplicate и её никогда не опросят.
-	q2 := positions.NewQueue(1)
+	q2 := positions.NewQueue(1, 0, time.Now)
 	enqueue(t, q2, dropped) // в свободную очередь та же поездка встаёт как обычно
 	if got := enqueue(t, q, dropped); got != positions.Dropped {
 		t.Errorf("повтор дропнутой в полную очередь = %q, want dropped, а не duplicate", got)
@@ -73,7 +86,7 @@ func TestQueue_OverflowDrops(t *testing.T) {
 func TestQueue_EnqueueAfterClose(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(10)
+	q := positions.NewQueue(10, 0, time.Now)
 	q.Close()
 	q.Close() // повторный Close безопасен
 
@@ -86,7 +99,7 @@ func TestQueue_EnqueueAfterClose(t *testing.T) {
 func TestQueue_CancelFreesTrip(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(10)
+	q := positions.NewQueue(10, 0, time.Now)
 	a := task()
 	enqueue(t, q, a)
 	q.Cancel(a.Trip.ID)
@@ -102,7 +115,7 @@ func TestQueue_CancelFreesTrip(t *testing.T) {
 func TestQueue_ConcurrentAccess(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(1000)
+	q := positions.NewQueue(1000, 0, time.Now)
 	tasks := make([]positions.Task, 20)
 	for i := range tasks {
 		tasks[i] = task()

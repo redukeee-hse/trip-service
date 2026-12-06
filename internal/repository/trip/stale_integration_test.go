@@ -83,6 +83,32 @@ func TestListStale(t *testing.T) {
 	}
 }
 
+func TestStillStale(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo, _ := setup(t)
+	tr := newTrip(t, uuid.New())
+	tr.StartedAt = tr.StartedAt.Truncate(time.Microsecond)
+	if err := repo.Create(ctx, tr); err != nil {
+		t.Fatalf("create trip: %v", err)
+	}
+	before := tr.StartedAt.Add(time.Minute)
+	snapshot := trip.StaleTrip{ID: tr.ID, DriverID: tr.DriverID, LastSeenAt: tr.StartedAt}
+	check := func(c trip.StaleTrip, want bool) {
+		t.Helper()
+		if got, err := repo.StillStale(ctx, c, before); err != nil || got != want {
+			t.Fatalf("StillStale(%v) = %v, %v; want %v", c, got, err, want)
+		}
+	}
+	check(snapshot, true)
+	if err := repo.TouchLastPosition(ctx, tr.ID, before); err != nil {
+		t.Fatalf("touch position: %v", err)
+	}
+	check(snapshot, false)
+	snapshot.LastSeenAt = before
+	check(snapshot, false) // точка на границе ещё не устарела
+}
+
 // Keyset-продолжение: у части поездок одинаковое время, порции по 2 режут
 // их посередине. Склеенные порции должны дать ровно полную выборку — без
 // пропусков и повторов.

@@ -4,12 +4,16 @@ package trip_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/redukeee-hse/avitoService/internal/domain/trip"
+	"github.com/redukeee-hse/avitoService/internal/usecase/trip/addposition"
 )
 
 func lastPositionAt(t *testing.T, tripID uuid.UUID) *time.Time {
@@ -96,6 +100,101 @@ func TestTouchLastPosition_OnlyMovesForward(t *testing.T) {
 		if got == nil || !got.Equal(s.want) {
 			t.Fatalf("%s: last_position_at = %v, want %v", s.name, got, s.want)
 		}
+	}
+}
+
+func TestTouchLastPosition_UsesServerTimeForUpdatedAt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo, _ := setup(t)
+	tr := newTrip(t, uuid.New())
+	if err := repo.Create(ctx, tr); err != nil {
+		t.Fatalf("create trip: %v", err)
+	}
+
+	var createdAt, before time.Time
+	if err := testPool.QueryRow(ctx,
+		`SELECT created_at, clock_timestamp() FROM trips WHERE id = $1`, tr.ID).
+		Scan(&createdAt, &before); err != nil {
+		t.Fatalf("read time before updating trip: %v", err)
+	}
+	recordedAt := createdAt.Add(-time.Hour)
+	if err := repo.TouchLastPosition(ctx, tr.ID, recordedAt); err != nil {
+		t.Fatalf("TouchLastPosition: %v", err)
+	}
+
+	var lastPosition, updatedAt, after time.Time
+	if err := testPool.QueryRow(ctx,
+		`SELECT last_position_at, updated_at, clock_timestamp() FROM trips WHERE id = $1`, tr.ID).
+		Scan(&lastPosition, &updatedAt, &after); err != nil {
+		t.Fatalf("read timestamps after updating trip: %v", err)
+	}
+	if !lastPosition.Equal(recordedAt) {
+		t.Errorf("last_position_at = %v, want %v", lastPosition, recordedAt)
+	}
+	if updatedAt.Before(before) || updatedAt.After(after) {
+		t.Errorf("updated_at = %v, want between server times %v and %v", updatedAt, before, after)
+	}
+}
+
+type noopPositionSideEffects struct{}
+
+func (noopPositionSideEffects) Cancel(uuid.UUID)              {}
+func (noopPositionSideEffects) PositionSaved(context.Context) {}
+
+func TestAddPosition_RollsBackWhenTripUpdateFails(t *testing.T) {
+	ctx := context.Background()
+	repo, tx := setup(t)
+	tr := newTrip(t, uuid.New())
+	if err := repo.Create(ctx, tr); err != nil {
+		t.Fatalf("create trip: %v", err)
+	}
+
+	// Триггер проверяет наличие точки в той же транзакции перед ошибкой UPDATE.
+	const rejectedUpdate = "reject trip update after position insert"
+	if _, err := testPool.Exec(ctx, `
+		CREATE FUNCTION reject_position_trip_update() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NOT EXISTS (SELECT 1 FROM trip_positions WHERE trip_id = NEW.id) THEN
+				RAISE EXCEPTION 'position insert did not happen before the update';
+			END IF;
+			RAISE EXCEPTION '`+rejectedUpdate+`';
+		END;
+		$$`); err != nil {
+		t.Fatalf("create trip update trigger function: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := testPool.Exec(ctx, `DROP FUNCTION reject_position_trip_update()`); err != nil {
+			t.Errorf("drop trip update trigger function: %v", err)
+		}
+	})
+	if _, err := testPool.Exec(ctx, fmt.Sprintf(`
+		CREATE TRIGGER reject_position_trip_update
+		BEFORE UPDATE OF last_position_at ON trips
+		FOR EACH ROW WHEN (OLD.id = '%s'::uuid)
+		EXECUTE FUNCTION reject_position_trip_update()`, tr.ID)); err != nil {
+		t.Fatalf("create trip update trigger: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := testPool.Exec(ctx, `DROP TRIGGER reject_position_trip_update ON trips`); err != nil {
+			t.Errorf("drop trip update trigger: %v", err)
+		}
+	})
+
+	sideEffects := noopPositionSideEffects{}
+	usecase := addposition.New(tx, repo, sideEffects, sideEffects, time.Now)
+	_, err := usecase.Execute(ctx, tr.ID, tr.StartPoint, tr.StartedAt)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Message != rejectedUpdate {
+		t.Fatalf("Execute: got %v, want trip update error after successful insert", err)
+	}
+
+	positions, err := repo.ListPositions(ctx, tr.ID)
+	if err != nil {
+		t.Fatalf("ListPositions after rollback: %v", err)
+	}
+	if len(positions) != 0 {
+		t.Errorf("positions after rollback = %v, want no rows", positions)
 	}
 }
 

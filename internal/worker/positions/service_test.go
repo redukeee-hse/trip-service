@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,7 +27,7 @@ type serviceEnv struct {
 func newService(t *testing.T, lister *blockingLister, pusher *fakePusher, queueSize int) *serviceEnv {
 	t.Helper()
 	env := &serviceEnv{
-		queue:   positions.NewQueue(queueSize),
+		queue:   positions.NewQueue(queueSize, 0, time.Now),
 		ticker:  &fakeTicker{c: make(chan time.Time)},
 		pusher:  pusher,
 		metrics: newFakeMetrics(),
@@ -38,7 +39,7 @@ func newService(t *testing.T, lister *blockingLister, pusher *fakePusher, queueS
 		positions.ScannerConfig{Interval: time.Second, StaleAfter: time.Second, BatchSize: 100},
 		func(time.Duration) positions.Ticker { return env.ticker },
 		time.Now, tracer, env.scans, log)
-	pool := positions.NewPool(env.queue, pusher, 2, time.Second, env.metrics, tracer, log, time.Now)
+	pool := positions.NewPool(env.queue, alwaysStale{}, pusher, positions.PoolConfig{Workers: 2, RequestTimeout: time.Second}, env.metrics, tracer, log, time.Now)
 	env.svc = positions.NewService(scanner, env.queue, pool)
 	return env
 }
@@ -162,5 +163,78 @@ func TestService_StopDeadline(t *testing.T) {
 	if err := stop(t, env.svc, ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Stop = %v, want context.DeadlineExceeded", err)
 	}
-	// Горутины воркеров к этому моменту обязаны завершиться — проверит goleak.
+}
+
+func TestService_StopDeadlineDuringScan(t *testing.T) {
+	t.Parallel()
+	lister := &blockingLister{entered: make(chan struct{}), release: make(chan struct{})}
+	defer close(lister.release)
+	env := newService(t, lister, &fakePusher{}, 1)
+	env.svc.Start()
+	env.ticker.tick(t)
+	<-lister.entered
+
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := stop(t, env.svc, ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop = %v, want context.DeadlineExceeded", err)
+	}
+	if got, _ := env.queue.Enqueue(task()); got != positions.Dropped {
+		t.Errorf("Enqueue after Stop = %s, want dropped", got)
+	}
+}
+
+type positionArrivesDuringList struct {
+	queue     *positions.Queue
+	candidate trip.StaleTrip
+	lastSeen  time.Time
+	now       time.Time
+}
+
+func (s *positionArrivesDuringList) ListStale(context.Context, time.Time, *trip.StaleCursor, uint64) ([]trip.StaleTrip, error) {
+	snapshot := s.candidate
+	s.lastSeen = s.now
+	s.queue.Cancel(snapshot.ID)
+	return []trip.StaleTrip{snapshot}, nil
+}
+
+func (s *positionArrivesDuringList) StillStale(_ context.Context, candidate trip.StaleTrip, before time.Time) (bool, error) {
+	return candidate.ID == s.candidate.ID && s.lastSeen.Before(before), nil
+}
+
+func TestService_SkipsPositionSavedBeforeEnqueue(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		q := positions.NewQueue(1, 0, time.Now)
+		candidate := task().Trip
+		repo := &positionArrivesDuringList{queue: q, candidate: candidate, lastSeen: candidate.LastSeenAt, now: time.Now()}
+		ticker := &fakeTicker{c: make(chan time.Time)}
+		tracer := noop.NewTracerProvider().Tracer("")
+		log := slog.New(slog.DiscardHandler)
+		scans, requests := &fakeScanMetrics{}, newFakeMetrics()
+		scanner := positions.NewScanner(repo, q,
+			positions.ScannerConfig{Interval: time.Second, StaleAfter: time.Minute, BatchSize: 10},
+			func(time.Duration) positions.Ticker { return ticker }, time.Now, tracer, scans, log)
+		pusher := &fakePusher{}
+		pool := positions.NewPool(q, repo, pusher,
+			positions.PoolConfig{Workers: 1, RequestTimeout: time.Second, StaleAfter: time.Minute},
+			requests, tracer, log, time.Now)
+		svc := positions.NewService(scanner, q, pool)
+		svc.Start()
+		ticker.tick(t)
+		synctest.Wait()
+		if err := svc.Stop(context.Background()); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+
+		if got := scans.get(positions.Queued); got != 1 {
+			t.Errorf("queued=%d, want 1: the scanner used the old snapshot", got)
+		}
+		if got := pusher.called(); len(got) != 0 {
+			t.Errorf("unexpected pushes: %v", got)
+		}
+		if got := requests.count(positions.ResultCancelled); got != 1 {
+			t.Errorf("cancelled=%d, want 1", got)
+		}
+	})
 }

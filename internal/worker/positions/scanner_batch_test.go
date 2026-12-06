@@ -94,7 +94,7 @@ func TestScanner_Batches_AllFit(t *testing.T) {
 	t.Parallel()
 
 	lister := newPagedLister(250, false)
-	q := positions.NewQueue(300)
+	q := positions.NewQueue(300, 0, time.Now)
 	m := runOneTick(t, lister, q, 100)
 
 	if n := lister.callCount(); n != 3 {
@@ -121,7 +121,7 @@ func TestScanner_Batches_StopOnFirstDrop(t *testing.T) {
 	t.Parallel()
 
 	lister := newPagedLister(250, false)
-	q := positions.NewQueue(50)
+	q := positions.NewQueue(50, 0, time.Now)
 	m := runOneTick(t, lister, q, 100)
 
 	if n := lister.callCount(); n != 1 {
@@ -141,7 +141,7 @@ func TestScanner_Batches_SameTimeOnBoundary(t *testing.T) {
 	t.Parallel()
 
 	lister := newPagedLister(25, true) // у всех одно время
-	q := positions.NewQueue(100)
+	q := positions.NewQueue(100, 0, time.Now)
 	m := runOneTick(t, lister, q, 10)
 
 	if m.get(positions.Queued) != 25 || m.get(positions.Duplicate) != 0 {
@@ -159,7 +159,7 @@ func TestScanner_Batches_ExactMultiple(t *testing.T) {
 	t.Parallel()
 
 	lister := newPagedLister(200, false)
-	q := positions.NewQueue(300)
+	q := positions.NewQueue(300, 0, time.Now)
 	m := runOneTick(t, lister, q, 100)
 
 	if m.get(positions.Queued) != 200 {
@@ -176,7 +176,7 @@ func TestScanner_Batches_NextTickFromStart(t *testing.T) {
 
 	lister := newPagedLister(30, false)
 	tk := &fakeTicker{c: make(chan time.Time)}
-	q := positions.NewQueue(10)
+	q := positions.NewQueue(10, 0, time.Now)
 	s := positions.NewScanner(lister, q,
 		positions.ScannerConfig{Interval: time.Second, StaleAfter: time.Second, BatchSize: 20},
 		func(time.Duration) positions.Ticker { return tk },

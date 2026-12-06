@@ -35,22 +35,27 @@ func (s *Service) Start() {
 	}()
 }
 
-// Stop останавливает сканер, затем даёт воркерам дообработать очередь до
-// дедлайна ctx. Возвращает ctx.Err(), если их пришлось прервать.
+// Stop ждёт сканер и воркеров в пределах общего дедлайна ctx.
 func (s *Service) Stop(ctx context.Context) error {
-	defer s.stopPool() // cancel вызываем всегда, и в успешной ветке тоже
+	defer s.stopPool()
 
 	s.stopScanner()
-	<-s.scannerDone
+	select {
+	case <-s.scannerDone:
+	case <-ctx.Done():
+	}
+	if err := ctx.Err(); err != nil {
+		s.stopPool()
+		s.queue.Close()
+		return err
+	}
 
 	s.queue.Close()
 
 	select {
 	case <-s.poolDone:
-		return nil
+		return ctx.Err()
 	case <-ctx.Done():
-		s.stopPool()
-		<-s.poolDone
 		return ctx.Err()
 	}
 }

@@ -135,7 +135,7 @@ func startScanner(t *testing.T, queueSize int, replies ...listReply) *scannerEnv
 	env := &scannerEnv{
 		ticker:  &fakeTicker{c: make(chan time.Time)},
 		lister:  &fakeLister{replies: replies},
-		queue:   positions.NewQueue(queueSize),
+		queue:   positions.NewQueue(queueSize, 0, time.Now),
 		metrics: &fakeScanMetrics{},
 		spans:   tracetest.NewSpanRecorder(),
 	}
@@ -284,7 +284,7 @@ func TestScanner_NoopTracer(t *testing.T) {
 	t.Parallel()
 
 	tk := &fakeTicker{c: make(chan time.Time)}
-	q := positions.NewQueue(10)
+	q := positions.NewQueue(10, 0, time.Now)
 	s := positions.NewScanner(&fakeLister{replies: []listReply{{trips: staleTrips(1)}}}, q,
 		positions.ScannerConfig{Interval: time.Second, StaleAfter: time.Second, BatchSize: 100},
 		func(time.Duration) positions.Ticker { return tk },

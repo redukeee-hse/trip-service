@@ -197,6 +197,43 @@ func TestRequestPosition_ReusesConnection(t *testing.T) {
 	}
 }
 
+func TestClient_CloseClosesIdleConnection(t *testing.T) {
+	t.Parallel()
+
+	idle := make(chan struct{})
+	closed := make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		switch s {
+		case http.StateIdle:
+			close(idle)
+		case http.StateClosed:
+			close(closed)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	c := newClient(t, srv.URL, time.Second)
+	if err := c.RequestPosition(context.Background(), uuid.New(), uuid.New()); err != nil {
+		t.Fatalf("RequestPosition: %v", err)
+	}
+	select {
+	case <-idle:
+	case <-time.After(time.Second):
+		t.Fatal("соединение не перешло в пул")
+	}
+
+	c.Close()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("простаивающее соединение осталось открытым")
+	}
+}
+
 // Вызов Push Service — отдельный клиентский спан, дочерний к текущему,
 // а контекст трейса уходит соседу в заголовке traceparent.
 func TestRequestPosition_Tracing(t *testing.T) {

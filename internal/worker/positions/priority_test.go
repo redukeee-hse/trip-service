@@ -38,7 +38,7 @@ func take(t *testing.T, q *positions.Queue) positions.Task {
 func TestPriority_Order(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(10)
+	q := positions.NewQueue(10, 0, time.Now)
 	mid, fresh, oldest := at(5*time.Minute), at(10*time.Minute), at(0)
 	q.Enqueue(mid)
 	q.Enqueue(fresh)
@@ -55,7 +55,7 @@ func TestPriority_Order(t *testing.T) {
 func TestPriority_SameTime(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(10)
+	q := positions.NewQueue(10, 0, time.Now)
 	for range 5 {
 		q.Enqueue(at(0))
 	}
@@ -74,7 +74,7 @@ func TestPriority_SameTime(t *testing.T) {
 func TestPriority_Eviction(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(2)
+	q := positions.NewQueue(2, 0, time.Now)
 	a, b := at(0), at(10*time.Minute)
 	q.Enqueue(a)
 	q.Enqueue(b)
@@ -94,7 +94,7 @@ func TestPriority_Eviction(t *testing.T) {
 	}
 
 	// Вытесненную можно поставить снова — она не застряла как duplicate.
-	q2 := positions.NewQueue(1)
+	q2 := positions.NewQueue(1, 0, time.Now)
 	if res, _ := q2.Enqueue(b); res != positions.Queued {
 		t.Errorf("вытесненная в свободную очередь = %q, want queued", res)
 	}
@@ -107,7 +107,7 @@ func TestPriority_Eviction(t *testing.T) {
 func TestPriority_EvictionTieDrops(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(1)
+	q := positions.NewQueue(1, 0, time.Now)
 	q.Enqueue(at(0))
 	if res, evicted := q.Enqueue(at(0)); res != positions.Dropped || evicted != nil {
 		t.Errorf("равное время = %q, evicted %v; want dropped", res, evicted)
@@ -118,7 +118,7 @@ func TestPriority_EvictionTieDrops(t *testing.T) {
 func TestPriority_CancelRemoves(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(10)
+	q := positions.NewQueue(10, 0, time.Now)
 	var cancelled int
 	q.OnCancel(func() { cancelled++ })
 	a, b := at(0), at(time.Minute)
@@ -143,7 +143,7 @@ func TestPriority_CancelRemoves(t *testing.T) {
 func TestPriority_TakeWaitsForEnqueue(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(10)
+	q := positions.NewQueue(10, 0, time.Now)
 	got := make(chan positions.Task, 1)
 	go func() {
 		tk, _ := q.Take(context.Background())
@@ -172,7 +172,7 @@ func TestPriority_TakeWaitsForEnqueue(t *testing.T) {
 func TestPriority_CloseAndCancelWakeWaiters(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(10)
+	q := positions.NewQueue(10, 0, time.Now)
 	var wg sync.WaitGroup
 	results := make(chan bool, 5)
 	for range 4 {
@@ -217,7 +217,7 @@ func TestPriority_AllWorkersWakeUp(t *testing.T) {
 		<-release
 		return nil
 	}}
-	q := positions.NewQueue(10)
+	q := positions.NewQueue(10, 0, time.Now)
 	wait := startPool(t, context.Background(), newPool(q, p, workers, newFakeMetrics()))
 
 	for i := range workers {
@@ -240,7 +240,7 @@ func TestPriority_AllWorkersWakeUp(t *testing.T) {
 func TestScanner_EvictionCountsDropped(t *testing.T) {
 	t.Parallel()
 
-	q := positions.NewQueue(2)
+	q := positions.NewQueue(2, 0, time.Now)
 	q.Enqueue(at(time.Hour))
 	q.Enqueue(at(2 * time.Hour))
 
