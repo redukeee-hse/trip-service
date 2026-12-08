@@ -58,6 +58,7 @@ func run() error {
 	}
 
 	c.Positions.Start()
+	c.Consumer.Start()
 
 	serverErr := make(chan error, 2)
 	go func() {
@@ -103,6 +104,10 @@ func shutdown(c *container.Container, timeout time.Duration) error {
 	}
 	if err := c.Positions.Stop(ctx); err != nil {
 		c.Logger.Warn("position workers did not finish in time, stopped forcibly", slog.String("error", err.Error()))
+		errs = append(errs, err)
+	}
+	if err := c.Consumer.Stop(ctx); err != nil {
+		c.Logger.Warn("kafka consumer did not finish in time", slog.String("error", err.Error()))
 		errs = append(errs, err)
 	}
 	if err := c.Close(ctx); err != nil {

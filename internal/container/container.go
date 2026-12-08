@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/redukeee-hse/avitoService/internal/config"
+	"github.com/redukeee-hse/avitoService/internal/consumer/tripcommands"
 	"github.com/redukeee-hse/avitoService/internal/gateway/push"
 	grpcserver "github.com/redukeee-hse/avitoService/internal/grpc/server"
 	addpositiongrpc "github.com/redukeee-hse/avitoService/internal/grpc/trip/addposition"
@@ -52,6 +53,7 @@ type Container struct {
 	GRPCServer *grpc.Server
 	Logger     *slog.Logger
 	Positions  *positions.Service
+	Consumer   *kafka.Consumer
 	pool       *pgxpool.Pool
 	push       *push.Client
 	producer   *kafka.Producer
@@ -167,6 +169,33 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 	addPosition := addpositionuc.New(txManager, trips, queue, positionMetrics, now)
 	listPositions := listpositionsuc.New(trips)
 
+	// consumer: обрабатывает CreateTripCommand из trip.commands.v1 идемпотентно.
+	commandsHandler := tripcommands.New(
+		txManager, trips, createTrip, kafkaProducer, cfg.Kafka.DLQTopic, kafkaMetrics, logger,
+	)
+	kafkaConsumer, err := kafka.NewConsumer(
+		cfg.Kafka.Brokers,
+		cfg.Kafka.CommandsTopic,
+		cfg.Kafka.ConsumerGroup,
+		commandsHandler,
+		providers.Tracer,
+		providers.Propagator,
+		logger,
+	)
+	if err != nil {
+		kafkaProducer.Close()
+		_ = pushClient.Close()
+		pool.Close()
+		return nil, err
+	}
+	if err := telemetry.RegisterConsumerLag(providers.Meter, kafkaConsumer.Lag, logger); err != nil {
+		_ = kafkaConsumer.Stop(context.WithoutCancel(ctx))
+		kafkaProducer.Close()
+		_ = pushClient.Close()
+		pool.Close()
+		return nil, err
+	}
+
 	// http
 	routes := router.New(router.Handlers{
 		Create:        createhttp.New(createTrip),
@@ -224,6 +253,7 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 		GRPCServer: grpcSrv,
 		Logger:     logger,
 		Positions:  positionsSvc,
+		Consumer:   kafkaConsumer,
 		pool:       pool,
 		push:       pushClient,
 		producer:   kafkaProducer,
