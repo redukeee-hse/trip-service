@@ -3,29 +3,30 @@ package config
 import (
 	"errors"
 	"fmt"
-	"net/url"
+	"net"
 	"os"
 	"time"
 )
 
 type PushConfig struct {
-	URL            string        // PUSH_HTTP_URL
+	URL            string        // PUSH_GRPC_ADDR
 	RequestTimeout time.Duration // PUSH_REQUEST_TIMEOUT
 }
 
 func loadPush() (PushConfig, error) {
-	raw := os.Getenv("PUSH_HTTP_URL")
-	if raw == "" {
-		return PushConfig{}, errors.New("PUSH_HTTP_URL не задан")
+	addr := os.Getenv("PUSH_GRPC_ADDR")
+	if addr == "" {
+		return PushConfig{}, errors.New("PUSH_GRPC_ADDR не задан")
 	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return PushConfig{}, fmt.Errorf("PUSH_HTTP_URL должен быть вида http://host:port, получено %q", raw)
+
+	if host, port, err := net.SplitHostPort(addr); err != nil || host == "" || port == "" {
+		return PushConfig{}, fmt.Errorf("PUSH_GRPC_ADDR должен быть вида host:port, получено %q", addr)
 	}
 
 	timeout, err := getDurationEnv("PUSH_REQUEST_TIMEOUT", time.Second)
 	if err != nil {
 		return PushConfig{}, err
 	}
-	return PushConfig{URL: raw, RequestTimeout: timeout}, nil
+
+	return PushConfig{URL: addr, RequestTimeout: timeout}, nil
 }

@@ -14,9 +14,16 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
 
 	"github.com/redukeee-hse/avitoService/internal/config"
 	"github.com/redukeee-hse/avitoService/internal/gateway/push"
+	grpcserver "github.com/redukeee-hse/avitoService/internal/grpc/server"
+	addpositiongrpc "github.com/redukeee-hse/avitoService/internal/grpc/trip/addposition"
+	creategrpc "github.com/redukeee-hse/avitoService/internal/grpc/trip/create"
+	finishgrpc "github.com/redukeee-hse/avitoService/internal/grpc/trip/finish"
+	getgrpc "github.com/redukeee-hse/avitoService/internal/grpc/trip/get"
+	listpositionsgrpc "github.com/redukeee-hse/avitoService/internal/grpc/trip/listpositions"
 	"github.com/redukeee-hse/avitoService/internal/http/health"
 	"github.com/redukeee-hse/avitoService/internal/http/middleware"
 	"github.com/redukeee-hse/avitoService/internal/http/router"
@@ -40,12 +47,13 @@ import (
 // Container — то, что нужно main: что запустить, чем логировать и что
 // закрыть при остановке.
 type Container struct {
-	Server    *http.Server
-	Logger    *slog.Logger
-	Positions *positions.Service
-	pool      *pgxpool.Pool
-	push      *push.Client
-	telemetry *telemetry.Providers
+	Server     *http.Server
+	GRPCServer *grpc.Server
+	Logger     *slog.Logger
+	Positions  *positions.Service
+	pool       *pgxpool.Pool
+	push       *push.Client
+	telemetry  *telemetry.Providers
 }
 
 // New собирает приложение снизу вверх: infra → repository → usecase → http.
@@ -105,7 +113,17 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 		pool.Close()
 		return nil, err
 	}
-	pushClient := push.New(cfg.Push.URL, cfg.Push.RequestTimeout, providers.Tracer, providers.Propagator)
+	pushClient, err := push.New(
+		cfg.Push.URL,
+		cfg.Push.RequestTimeout,
+		providers.Tracer,
+		providers.Meter,
+		providers.Propagator,
+	)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
 	tracer := providers.Tracer.Tracer("github.com/redukeee-hse/avitoService/internal/worker/positions")
 	positionsSvc := positions.NewService(
 		positions.NewScanner(trips, queue, positions.ScannerConfig{
@@ -142,6 +160,21 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 
 	metrics, err := middleware.Metrics(providers.Meter, routes)
 	if err != nil {
+		_ = pushClient.Close()
+		pool.Close()
+		return nil, err
+	}
+
+	// grpc: те же самые usecase без дублирования бизнес-логики.
+	grpcSrv, err := grpcserver.New(grpcserver.Handlers{
+		Create:        creategrpc.New(createTrip),
+		Get:           getgrpc.New(getTrip),
+		Finish:        finishgrpc.New(finishTrip),
+		AddPosition:   addpositiongrpc.New(addPosition),
+		ListPositions: listpositionsgrpc.New(listPositions),
+	}, providers.Tracer, providers.Meter, providers.Propagator, logger)
+	if err != nil {
+		_ = pushClient.Close()
 		pool.Close()
 		return nil, err
 	}
@@ -168,26 +201,30 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 	}
 
 	return &Container{
-		Server:    server,
-		Logger:    logger,
-		Positions: positionsSvc,
-		pool:      pool,
-		push:      pushClient,
-		telemetry: providers,
+		Server:     server,
+		GRPCServer: grpcSrv,
+		Logger:     logger,
+		Positions:  positionsSvc,
+		pool:       pool,
+		push:       pushClient,
+		telemetry:  providers,
 	}, nil
 }
 
-// Close освобождает ресурсы. Вызывать после Server.Shutdown и Positions.Stop.
+// Close освобождает ресурсы. Вызывать после Server.Shutdown, GRPCServer.GracefulStop и Positions.Stop.
 //
 // Сначала телеметрия, потом пул: при остановке SDK дописывает накопленные
 // спаны и делает последний сбор метрик, а gauge tripgo.trips.active для
 // этого ходит в БД. Закрой пул раньше — последний сбор упадёт с ошибкой.
 func (c *Container) Close(ctx context.Context) error {
-	c.push.Close()
-	err := c.telemetry.Shutdown(ctx)
+	pushErr := c.push.Close()
+	telErr := c.telemetry.Shutdown(ctx)
 	c.pool.Close()
-	if err != nil {
-		return fmt.Errorf("telemetry shutdown: %w", err)
+	if pushErr != nil {
+		pushErr = fmt.Errorf("push client close: %w", pushErr)
 	}
-	return nil
+	if telErr != nil {
+		telErr = fmt.Errorf("telemetry shutdown: %w", telErr)
+	}
+	return errors.Join(pushErr, telErr)
 }

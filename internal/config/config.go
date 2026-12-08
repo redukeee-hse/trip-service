@@ -11,6 +11,7 @@ import (
 
 type Config struct {
 	Addr              string
+	GRPCAddr          string
 	LogLvl            slog.Level
 	ShutdownTimeout   time.Duration
 	ReadHeaderTimeout time.Duration
@@ -35,6 +36,7 @@ type DBConfig struct {
 
 func LoadConfig() (Config, error) {
 	addr := getStringEnv("HTTP_ADDR", ":8080")
+	grpcAddr := getStringEnv("GRPC_ADDR", ":9091")
 
 	logLvl, err := getLogLevelEnv(
 		"LOG_LEVEL",
@@ -154,6 +156,7 @@ func LoadConfig() (Config, error) {
 
 	return Config{
 		Addr:              addr,
+		GRPCAddr:          grpcAddr,
 		LogLvl:            logLvl,
 		ShutdownTimeout:   shutdownTimeout,
 		ReadHeaderTimeout: readHeaderTimeout,
