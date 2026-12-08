@@ -6,13 +6,19 @@ GOOSE := go tool goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)"
 
 .PHONY: generate run migrate migrate-down migrate-status db docker-build docker-run test test-integration lint mutation
 
-generate:
+BUF := $(CURDIR)/bin/buf
+
+$(BUF):
+	GOBIN=$(CURDIR)/bin go install github.com/bufbuild/buf/cmd/buf@v1.76.0
+
+generate: $(BUF)
 	go tool oapi-codegen \
 		-generate types,chi-server \
 		-package api \
 		-include-operation-ids createTrip,getTrip,finishTrip,createTripPosition,listTripPositions,health,ready \
 		-o internal/generated/api.gen.go \
 		contracts/openapi/trip-service.openapi.yaml
+	$(BUF) generate contracts/proto
 	go generate ./...
 
 run:
