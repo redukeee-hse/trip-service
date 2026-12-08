@@ -1,5 +1,4 @@
-// Package tripapi переводит доменную поездку в тело ответа API.
-// Общий для ручек create, get и finish: все три отдают api.Trip.
+// Package tripapi переводит доменную поездку и её точки в тело ответа API.
 package tripapi
 
 import (
@@ -18,5 +17,14 @@ func FromDomain(t trip.Trip) api.Trip {
 		Status:     api.TripStatus(t.Status),
 		StartedAt:  t.StartedAt,
 		FinishedAt: t.FinishedAt,
+	}
+}
+
+func PositionFromDomain(p trip.Position) api.TripPosition {
+	return api.TripPosition{
+		Id:          p.ID,
+		TripId:      p.TripID,
+		Coordinates: api.Coordinates{Latitude: p.Coordinates.Latitude, Longitude: p.Coordinates.Longitude},
+		RecordedAt:  p.RecordedAt,
 	}
 }
