@@ -24,3 +24,8 @@ type txManager interface {
 type tripMetrics interface {
 	TripCompleted(ctx context.Context)
 }
+
+// tripEventPublisher публикует событие о завершении поездки (trip.events.v1).
+type tripEventPublisher interface {
+	TripCompleted(ctx context.Context, t trip.Trip) error
+}

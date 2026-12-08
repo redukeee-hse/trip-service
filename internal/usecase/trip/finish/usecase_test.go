@@ -54,6 +54,7 @@ func TestUsecase_Execute_Success(t *testing.T) {
 	tx := NewMocktxManager(ctrl)
 	repo := NewMocktripRepository(ctrl)
 	metrics := NewMocktripMetrics(ctrl)
+	events := NewMocktripEventPublisher(ctrl)
 
 	id := uuid.New()
 	stored := activeTrip(id)
@@ -67,8 +68,9 @@ func TestUsecase_Execute_Success(t *testing.T) {
 	)
 	// Счётчик tripgo.trips.completed — ровно один раз на успешное завершение.
 	metrics.EXPECT().TripCompleted(gomock.Any()).Times(1)
+	events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 
-	got, err := finish.New(tx, repo, fixedClock, metrics, slog.New(slog.DiscardHandler)).Execute(context.Background(), id)
+	got, err := finish.New(tx, repo, fixedClock, metrics, events, slog.New(slog.DiscardHandler)).Execute(context.Background(), id)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -153,12 +155,13 @@ func TestUsecase_Execute_Errors(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			tx := NewMocktxManager(ctrl)
 			repo := NewMocktripRepository(ctrl)
-			// Без EXPECT: при ошибке счётчик трогать нельзя, строгий мок это проверит.
+			// Без EXPECT: при ошибке счётчик и события трогать нельзя, строгий мок это проверит.
 			metrics := NewMocktripMetrics(ctrl)
+			events := NewMocktripEventPublisher(ctrl)
 			id := uuid.New()
 			tt.setup(tx, repo, id)
 
-			got, err := finish.New(tx, repo, fixedClock, metrics, slog.New(slog.DiscardHandler)).Execute(context.Background(), id)
+			got, err := finish.New(tx, repo, fixedClock, metrics, events, slog.New(slog.DiscardHandler)).Execute(context.Background(), id)
 
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("err = %v, want errors.Is(%v)", err, tt.wantErr)

@@ -32,6 +32,7 @@ import (
 	finishhttp "github.com/redukeee-hse/avitoService/internal/http/trip/finish"
 	gethttp "github.com/redukeee-hse/avitoService/internal/http/trip/get"
 	listpositionshttp "github.com/redukeee-hse/avitoService/internal/http/trip/listpositions"
+	"github.com/redukeee-hse/avitoService/internal/infra/kafka"
 	"github.com/redukeee-hse/avitoService/internal/infra/postgres"
 	"github.com/redukeee-hse/avitoService/internal/infra/postgres/transaction"
 	"github.com/redukeee-hse/avitoService/internal/infra/telemetry"
@@ -53,6 +54,7 @@ type Container struct {
 	Positions  *positions.Service
 	pool       *pgxpool.Pool
 	push       *push.Client
+	producer   *kafka.Producer
 	telemetry  *telemetry.Providers
 }
 
@@ -104,6 +106,23 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 		return nil, err
 	}
 
+	kafkaMetrics, err := telemetry.NewKafkaMetrics(providers.Meter)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	kafkaProducer, err := kafka.NewProducer(
+		cfg.Kafka.Brokers,
+		cfg.Kafka.EventsTopic,
+		kafkaMetrics,
+		providers.Tracer,
+		providers.Propagator,
+	)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+
 	// worker: очередь нужна ручке координат, поэтому создаётся раньше usecase.
 	queue := positions.NewQueue(cfg.Positions.QueueSize, cfg.Positions.CheckInterval, time.Now)
 	queue.OnCancel(func() {
@@ -144,7 +163,7 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 	now := time.Now
 	createTrip := createuc.New(txManager, trips, trips, now, tripMetrics, logger)
 	getTrip := getuc.New(trips)
-	finishTrip := finishuc.New(txManager, trips, now, tripMetrics, logger)
+	finishTrip := finishuc.New(txManager, trips, now, tripMetrics, kafkaProducer, logger)
 	addPosition := addpositionuc.New(txManager, trips, queue, positionMetrics, now)
 	listPositions := listpositionsuc.New(trips)
 
@@ -207,6 +226,7 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 		Positions:  positionsSvc,
 		pool:       pool,
 		push:       pushClient,
+		producer:   kafkaProducer,
 		telemetry:  providers,
 	}, nil
 }
@@ -217,6 +237,7 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 // спаны и делает последний сбор метрик, а gauge tripgo.trips.active для
 // этого ходит в БД. Закрой пул раньше — последний сбор упадёт с ошибкой.
 func (c *Container) Close(ctx context.Context) error {
+	c.producer.Close()
 	pushErr := c.push.Close()
 	telErr := c.telemetry.Shutdown(ctx)
 	c.pool.Close()

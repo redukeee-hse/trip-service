@@ -23,6 +23,7 @@ type Config struct {
 	Telemetry         TelemetryConfig
 	Push              PushConfig
 	Positions         PositionsConfig
+	Kafka             KafkaConfig
 }
 
 type DBConfig struct {
@@ -154,6 +155,11 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 
+	kafkaCfg, err := loadKafka()
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		Addr:              addr,
 		GRPCAddr:          grpcAddr,
@@ -167,6 +173,7 @@ func LoadConfig() (Config, error) {
 		Telemetry:         telemetry,
 		Push:              push,
 		Positions:         positions,
+		Kafka:             kafkaCfg,
 		DB: DBConfig{
 			URL:             url,
 			MaxConns:        maxConns,
