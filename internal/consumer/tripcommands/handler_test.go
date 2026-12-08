@@ -29,12 +29,16 @@ func runInTx(tx *MocktxManager) {
 
 func validMessage(t *testing.T, cmdID, userID, driverID uuid.UUID) kafka.Message {
 	t.Helper()
+	type point struct {
+		Lat float64 `json:"latitude"`
+		Lon float64 `json:"longitude"`
+	}
 	body, err := json.Marshal(map[string]any{
 		"command_id":  cmdID.String(),
 		"user_id":     userID.String(),
 		"driver_id":   driverID.String(),
-		"start_point": map[string]float64{"latitude": 59.9398, "longitude": 30.3146},
-		"end_point":   map[string]float64{"latitude": 59.9290, "longitude": 30.3626},
+		"start_point": point{Lat: 59.9398, Lon: 30.3146},
+		"end_point":   point{Lat: 59.9290, Lon: 30.3626},
 		"price":       1450,
 		"issued_at":   time.Now().UTC().Format(time.RFC3339),
 		"extra_field": "ignored",

@@ -1,21 +1,90 @@
 # Trip Service — Go backend для сервиса поездок
 
-HTTP API для создания, получения и завершения поездок и сбора координат.
-Сервис сам опрашивает водителей молчащих поездок через Push Service. Учебный проект курса
-«Разработка микросервисов на Go». Данные хранятся в PostgreSQL, схема
-накатывается миграциями goose, HTTP-слой генерируется из OpenAPI-контракта.
+HTTP и gRPC API для создания, получения и завершения поездок, сбора координат
+и обработки событий в Kafka (Redpanda). Сервис сам опрашивает водителей молчащих
+поездок через Push Service (gRPC). Учебный проект курса «Разработка микросервисов на Go».
 
-**Стек:** Go · Chi · PostgreSQL · pgx / pgxpool · Squirrel · goose · OpenAPI · oapi-codegen ·
-log/slog · OpenTelemetry · gomock · testcontainers-go · golangci-lint · Docker.
+**Стек:** Go · Chi · gRPC · Protobuf (`buf`) · Kafka / Redpanda (`franz-go`) · PostgreSQL ·
+pgx / pgxpool · Squirrel · goose · OpenAPI · oapi-codegen · log/slog · OpenTelemetry ·
+gomock · testcontainers-go · golangci-lint · Docker.
 
-**Главное:** транзакционная запись поездки и истории статусов, идемпотентное
-создание по `Idempotency-Key`, защита от двух активных поездок водителя
-частичным уникальным индексом, конкурентное завершение через
-`SELECT ... FOR UPDATE`, фоновый опрос устаревших поездок (сканер → ограниченная
-очередь → worker pool → Push Service) с корректной остановкой. Код разложен по слоям с зависимостями внутрь, покрыт
-unit- и интеграционными тестами и отдаёт логи, трейсы и метрики. Подробности —
-в разделах [Архитектура](#архитектура), [Опрос устаревших поездок](#опрос-устаревших-поездок),
-[Observability](#observability) и [Решения](#решения).
+## Что сделано в ЛР4
+
+- **Proto-контракт и кодогенерация:** `contracts/proto/trip/v1/trip_service.proto`
+  и `contracts/proto/push/v1/push.proto`. Код генерируется через `buf` (`buf.gen.yaml`,
+  плагины `protoc-gen-go` и `protoc-gen-go-grpc` подключены через `go tool`) командой
+  `make generate`.
+- **gRPC-сервер (`GRPC_ADDR=:9091`):** все 5 методов (`CreateTrip`, `GetTrip`,
+  `FinishTrip`, `AddPosition`, `ListPositions`) работают над теми же `usecase`, что и HTTP.
+  Единый маппинг ошибок (`internal/grpc/domainerror`), interceptor'ы (`Logging → Metrics → Recover`),
+  `otelgrpc`, `grpc_health_v1`, `reflection` и `GracefulStop` в общем `SHUTDOWN_TIMEOUT`.
+- **Перевод Push Service на gRPC (`internal/gateway/push`):** HTTP-реализация заменена
+  на gRPC-клиент (`PUSH_GRPC_ADDR`); интерфейс в `worker/positions` и `usecase` не менялись.
+- **Kafka Producer (`trip.events.v1`):** при завершении поездки публикуется JSON-событие
+  `TripCompletedEvent` с ключом `trip_id` и заголовками `event_type`, `event_id`, `content-type`.
+- **Kafka Consumer (`trip.commands.v1`) + Inbox + DLQ (`trip.commands.v1.dlq`):**
+  миграция `processed_commands`, ручной коммит оффсетов (at-least-once), независимая
+  обработка партиций, идемпотентное создание поездки в одной транзакции и отправка
+  необработанных сообщений в DLQ с диагностическими заголовками.
+- **Сквозная трассировка (ЛР4\*):** W3C `traceparent` пробрасывается через gRPC-метаданные
+  (`otelgrpc`) и заголовки сообщений Kafka (`InjectTrace` / `ExtractTrace`).
+
+## gRPC и события (ЛР4)
+
+### Методы gRPC (`tripgo.trip.v1.TripService`)
+
+| Метод | Назначение |
+|---|---|
+| `CreateTrip` | создание поездки |
+| `GetTrip` | получение поездки по `trip_id` |
+| `FinishTrip` | завершение активной поездки + публикация `TripCompletedEvent` |
+| `AddPosition` | сохранение координаты активной поездки |
+| `ListPositions` | получение маршрута поездки |
+
+### Маппинг ошибок (`internal/grpc/domainerror`)
+
+| Доменная ошибка | gRPC-код | HTTP-код |
+|---|---|---|
+| `*trip.ValidationError` / невалидный запрос | `INVALID_ARGUMENT` | `400` |
+| `trip.ErrTripNotFound` | `NOT_FOUND` | `404` |
+| `trip.ErrTripCompleted` | `FAILED_PRECONDITION` | `409` |
+| `trip.ErrDriverBusy`, `ErrIdempotencyConflict` | `ALREADY_EXISTS` | `409` |
+| Прочие / ошибки БД (без деталей наружу) | `INTERNAL` | `500` |
+
+### Топики Kafka, ключи и заголовки
+
+| Топик | Направление | Сообщение | Ключ | Заголовки |
+|---|---|---|---|---|
+| `trip.events.v1` | Producer | `TripCompletedEvent` (JSON) | `trip_id` | `event_type=trip.completed`, `event_id`, `content-type=application/json`, `traceparent` |
+| `trip.commands.v1` | Consumer (`trip-service`) | `CreateTripCommand` (JSON) | `driver_id` | `content-type=application/json`, `traceparent` |
+| `trip.commands.v1.dlq` | Producer (DLQ) | исходное тело | исходный ключ | исходные + `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at` |
+
+### Схема обработки команды в Consumer (`internal/consumer/tripcommands`)
+
+1. Парсинг JSON и проверка обязательных полей (`command_id`, `user_id`, `driver_id`, `start_point`, `end_point`).
+   При ошибке → отправка в `trip.commands.v1.dlq` (`reason=invalid_payload`), метрика `result=dlq`, лог `Error`, **коммит оффсета**.
+2. Одна транзакция БД (`TxManager.Do`):
+   - `CommandProcessed(command_id)` — если команда уже в `processed_commands`, транзакция завершается с `duplicate`, поездка не создаётся, метрика `result=duplicate`, **коммит оффсета**;
+   - `createTrip.Execute(...)` — создание поездки;
+   - `RecordCommand(command_id, trip_id)` (`INSERT ... ON CONFLICT DO NOTHING`) — при гонке откатывает транзакцию и также считается `duplicate`.
+3. При ошибке создания (например, `ErrDriverBusy` для нового `command_id` или сбое валидации) → отправка в DLQ (`reason=create_trip_failed`), метрика `result=dlq`, лог `Error`, **коммит оффсета**.
+4. Если даже запись в DLQ не удалась → `Handle` возвращает ошибку, оффсет **не коммитится**, чтобы сообщение не потерялось.
+
+### Где может потеряться событие `TripCompletedEvent`
+
+Публикация в `trip.events.v1` выполняется в `usecase/trip/finish` **после** коммита транзакции в PostgreSQL.
+Если в момент между коммитом в БД и отправкой в Kafka упадёт брокер, моргнёт сеть или процесс получит `SIGKILL`, то поездка в БД уже останется в статусе `completed` (клиент получит `200`/`OK`), а событие `TripCompletedEvent` **потеряется** (в лог уйдёт `Error`, вырастет `tripgo.events.published{result="error"}`).
+Надёжно эту проблему закрывает паттерн **Transactional Outbox** (ЛР5, вариант A), где событие пишется в таблицу `outbox_events` в той же транзакции БД.
+
+### Проверка ЛР4
+
+```bash
+make generate && make lint && make test
+tripgoctl environment start && make migrate && make run
+
+grpcurl -plaintext localhost:9091 list
+grpcurl -plaintext -d '{"trip_id":"'$TRIP_ID'"}' localhost:9091 tripgo.trip.v1.TripService/GetTrip
+```
 
 ## Что сделано в ЛР3
 

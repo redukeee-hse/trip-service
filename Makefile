@@ -58,10 +58,10 @@ test:
 lint:
 	golangci-lint run ./...
 
-# Интеграционные тесты репозитория: PostgreSQL поднимается через testcontainers-go
-# (нужен запущенный Docker), миграции накатываются из migrations/.
+# Интеграционные тесты репозитория и Kafka-консьюмера: контейнеры поднимаются
+# через testcontainers-go (нужен запущенный Docker), миграции — из migrations/.
 test-integration:
-	go test -tags=integration -race -count=2 ./internal/repository/...
+	go test -tags=integration -race -count=1 ./internal/repository/... ./internal/consumer/...
 
 # Мутационное тестирование domain и usecase (задание со звёздочкой ЛР2).
 # gremlins меняет условия и арифметику, go-mutesting ещё и удаляет инструкции.
