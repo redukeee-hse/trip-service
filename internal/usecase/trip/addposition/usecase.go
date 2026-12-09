@@ -16,11 +16,18 @@ type Usecase struct {
 	repo     tripRepository
 	requests positionRequests
 	metrics  positionMetrics
+	stream   positionBroadcaster
 	now      func() time.Time
 }
 
 func New(tx txManager, repo tripRepository, requests positionRequests, metrics positionMetrics, now func() time.Time) *Usecase {
 	return &Usecase{tx: tx, repo: repo, requests: requests, metrics: metrics, now: now}
+}
+
+// WithStream подключает рассылку новых координат подписчикам WatchTripPositions.
+func (u *Usecase) WithStream(stream positionBroadcaster) *Usecase {
+	u.stream = stream
+	return u
 }
 
 // Execute сохраняет точку и сдвигает last_position_at в одной транзакции.
@@ -56,6 +63,9 @@ func (u *Usecase) Execute(
 
 	// После коммита: откатившаяся транзакция точку не сохранила.
 	u.requests.Cancel(tripID)
+	if u.stream != nil {
+		u.stream.Publish(saved)
+	}
 	u.metrics.PositionSaved(ctx)
 	return saved, nil
 }
