@@ -17,11 +17,18 @@ type Usecase struct {
 	now     func() time.Time
 	metrics tripMetrics
 	events  tripEventPublisher
+	stream  tripStreamCloser
 	log     *slog.Logger
 }
 
 func New(tx txManager, repo tripRepository, now func() time.Time, metrics tripMetrics, events tripEventPublisher, log *slog.Logger) *Usecase {
 	return &Usecase{repo: repo, tx: tx, now: now, metrics: metrics, events: events, log: log}
+}
+
+// WithStream подключает закрытие потоков WatchTripPositions при завершении поездки.
+func (u *Usecase) WithStream(stream tripStreamCloser) *Usecase {
+	u.stream = stream
+	return u
 }
 
 func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
@@ -54,6 +61,9 @@ func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (trip.Trip, error) 
 	u.metrics.TripCompleted(ctx)
 	u.log.InfoContext(ctx, "trip completed", slog.String("trip_id", result.ID.String()))
 
+	if u.stream != nil {
+		u.stream.CloseTrip(result.ID)
+	}
 	if err = u.events.TripCompleted(ctx, result); err != nil {
 		u.log.ErrorContext(ctx, "failed to publish trip.completed event", "trip_id", result.ID.String(), "error", err)
 	}

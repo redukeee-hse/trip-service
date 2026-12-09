@@ -40,6 +40,7 @@ gomock · testcontainers-go · golangci-lint · Docker.
 | `FinishTrip` | завершение активной поездки + публикация `TripCompletedEvent` |
 | `AddPosition` | сохранение координаты активной поездки |
 | `ListPositions` | получение маршрута поездки |
+| `WatchTripPositions` | *(★)* server-streaming новых координат активной поездки (`internal/infra/positionstream`, закрывается при `FinishTrip` и graceful shutdown) |
 
 ### Маппинг ошибок (`internal/grpc/domainerror`)
 
@@ -84,6 +85,7 @@ tripgoctl environment start && make migrate && make run
 
 grpcurl -plaintext localhost:9091 list
 grpcurl -plaintext -d '{"trip_id":"'$TRIP_ID'"}' localhost:9091 tripgo.trip.v1.TripService/GetTrip
+grpcurl -plaintext -d '{"trip_id":"'$TRIP_ID'"}' localhost:9091 tripgo.trip.v1.TripService/WatchTripPositions
 ```
 
 ## Что сделано в ЛР3

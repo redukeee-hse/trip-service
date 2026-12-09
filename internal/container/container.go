@@ -25,6 +25,7 @@ import (
 	finishgrpc "github.com/redukeee-hse/avitoService/internal/grpc/trip/finish"
 	getgrpc "github.com/redukeee-hse/avitoService/internal/grpc/trip/get"
 	listpositionsgrpc "github.com/redukeee-hse/avitoService/internal/grpc/trip/listpositions"
+	watchpositionsgrpc "github.com/redukeee-hse/avitoService/internal/grpc/trip/watchpositions"
 	"github.com/redukeee-hse/avitoService/internal/http/health"
 	"github.com/redukeee-hse/avitoService/internal/http/middleware"
 	"github.com/redukeee-hse/avitoService/internal/http/router"
@@ -34,6 +35,7 @@ import (
 	gethttp "github.com/redukeee-hse/avitoService/internal/http/trip/get"
 	listpositionshttp "github.com/redukeee-hse/avitoService/internal/http/trip/listpositions"
 	"github.com/redukeee-hse/avitoService/internal/infra/kafka"
+	"github.com/redukeee-hse/avitoService/internal/infra/positionstream"
 	"github.com/redukeee-hse/avitoService/internal/infra/postgres"
 	"github.com/redukeee-hse/avitoService/internal/infra/postgres/transaction"
 	"github.com/redukeee-hse/avitoService/internal/infra/telemetry"
@@ -57,6 +59,7 @@ type Container struct {
 	pool       *pgxpool.Pool
 	push       *push.Client
 	producer   *kafka.Producer
+	posHub     *positionstream.Hub
 	telemetry  *telemetry.Providers
 }
 
@@ -162,11 +165,12 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 
 	// usecase: один *triprepo.Repository реализует все узкие интерфейсы,
 	// компилятор проверяет это прямо здесь.
+	posHub := positionstream.NewHub(positionstream.DefaultBufferSize)
 	now := time.Now
 	createTrip := createuc.New(txManager, trips, trips, now, tripMetrics, logger)
 	getTrip := getuc.New(trips)
-	finishTrip := finishuc.New(txManager, trips, now, tripMetrics, kafkaProducer, logger)
-	addPosition := addpositionuc.New(txManager, trips, queue, positionMetrics, now)
+	finishTrip := finishuc.New(txManager, trips, now, tripMetrics, kafkaProducer, logger).WithStream(posHub)
+	addPosition := addpositionuc.New(txManager, trips, queue, positionMetrics, now).WithStream(posHub)
 	listPositions := listpositionsuc.New(trips)
 
 	// consumer: обрабатывает CreateTripCommand из trip.commands.v1 идемпотентно.
@@ -215,11 +219,12 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 
 	// grpc: те же самые usecase без дублирования бизнес-логики.
 	grpcSrv, err := grpcserver.New(grpcserver.Handlers{
-		Create:        creategrpc.New(createTrip),
-		Get:           getgrpc.New(getTrip),
-		Finish:        finishgrpc.New(finishTrip),
-		AddPosition:   addpositiongrpc.New(addPosition),
-		ListPositions: listpositionsgrpc.New(listPositions),
+		Create:         creategrpc.New(createTrip),
+		Get:            getgrpc.New(getTrip),
+		Finish:         finishgrpc.New(finishTrip),
+		AddPosition:    addpositiongrpc.New(addPosition),
+		ListPositions:  listpositionsgrpc.New(listPositions),
+		WatchPositions: watchpositionsgrpc.New(getTrip, posHub),
 	}, providers.Tracer, providers.Meter, providers.Propagator, logger)
 	if err != nil {
 		_ = pushClient.Close()
@@ -257,8 +262,15 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 		pool:       pool,
 		push:       pushClient,
 		producer:   kafkaProducer,
+		posHub:     posHub,
 		telemetry:  providers,
 	}, nil
+}
+
+// CloseStreams закрывает все открытые потоки WatchTripPositions, чтобы
+// GRPCServer.GracefulStop не ждал бесконечно подключённых подписчиков.
+func (c *Container) CloseStreams() {
+	c.posHub.Close()
 }
 
 // Close освобождает ресурсы. Вызывать после Server.Shutdown, GRPCServer.GracefulStop и Positions.Stop.

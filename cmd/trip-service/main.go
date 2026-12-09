@@ -98,6 +98,7 @@ func shutdown(c *container.Container, timeout time.Duration) error {
 		c.Logger.Warn("graceful shutdown timed out, closing forcibly", slog.String("error", err.Error()))
 		errs = append(errs, err, c.Server.Close())
 	}
+	c.CloseStreams()
 	if err := stopGRPC(ctx, c); err != nil {
 		c.Logger.Warn("grpc graceful stop timed out, stopping forcibly", slog.String("error", err.Error()))
 		errs = append(errs, err)

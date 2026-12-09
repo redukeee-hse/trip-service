@@ -29,3 +29,8 @@ type tripMetrics interface {
 type tripEventPublisher interface {
 	TripCompleted(ctx context.Context, t trip.Trip) error
 }
+
+// tripStreamCloser закрывает открытые потоки WatchTripPositions при завершении поездки.
+type tripStreamCloser interface {
+	CloseTrip(tripID uuid.UUID)
+}

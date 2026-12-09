@@ -47,6 +47,14 @@ func activeTrip(id uuid.UUID) trip.Trip {
 	}
 }
 
+type stubStreamCloser struct {
+	closed []uuid.UUID
+}
+
+func (s *stubStreamCloser) CloseTrip(tripID uuid.UUID) {
+	s.closed = append(s.closed, tripID)
+}
+
 func TestUsecase_Execute_Success(t *testing.T) {
 	t.Parallel()
 
@@ -70,9 +78,15 @@ func TestUsecase_Execute_Success(t *testing.T) {
 	metrics.EXPECT().TripCompleted(gomock.Any()).Times(1)
 	events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 
-	got, err := finish.New(tx, repo, fixedClock, metrics, events, slog.New(slog.DiscardHandler)).Execute(context.Background(), id)
+	stream := &stubStreamCloser{}
+	got, err := finish.New(tx, repo, fixedClock, metrics, events, slog.New(slog.DiscardHandler)).
+		WithStream(stream).
+		Execute(context.Background(), id)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(stream.closed) != 1 || stream.closed[0] != id {
+		t.Errorf("stream.closed = %+v, want [%s]", stream.closed, id)
 	}
 
 	if got.Status != trip.StatusCompleted {

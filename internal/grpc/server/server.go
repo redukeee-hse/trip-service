@@ -23,15 +23,17 @@ import (
 	"github.com/redukeee-hse/avitoService/internal/grpc/trip/finish"
 	"github.com/redukeee-hse/avitoService/internal/grpc/trip/get"
 	"github.com/redukeee-hse/avitoService/internal/grpc/trip/listpositions"
+	"github.com/redukeee-hse/avitoService/internal/grpc/trip/watchpositions"
 )
 
 // Handlers — хендлеры gRPC-методов, которые собирает container.
 type Handlers struct {
-	Create        *create.Handler
-	Get           *get.Handler
-	Finish        *finish.Handler
-	AddPosition   *addposition.Handler
-	ListPositions *listpositions.Handler
+	Create         *create.Handler
+	Get            *get.Handler
+	Finish         *finish.Handler
+	AddPosition    *addposition.Handler
+	ListPositions  *listpositions.Handler
+	WatchPositions *watchpositions.Handler
 }
 
 type tripServer struct {
@@ -59,6 +61,10 @@ func (s *tripServer) AddPosition(ctx context.Context, req *tripv1.AddPositionReq
 
 func (s *tripServer) ListPositions(ctx context.Context, req *tripv1.ListPositionsRequest) (*tripv1.ListPositionsResponse, error) {
 	return s.h.ListPositions.Handle(ctx, req)
+}
+
+func (s *tripServer) WatchTripPositions(req *tripv1.WatchTripPositionsRequest, stream grpc.ServerStreamingServer[tripv1.Position]) error {
+	return s.h.WatchPositions.Handle(req, stream)
 }
 
 // New создаёт настроенный *grpc.Server с otelgrpc, interceptor'ами
