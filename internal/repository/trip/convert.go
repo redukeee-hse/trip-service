@@ -7,7 +7,10 @@ import (
 )
 
 // colStatus — колонка статуса: встречается в SELECT, INSERT и UPDATE.
-const colStatus = "status"
+const (
+	colStatus         = "status"
+	colLastPositionAt = "last_position_at"
+)
 
 // tripColumns и scanTrip держат список колонок и порядок Scan в одном месте,
 // чтобы SELECT и сканирование не разъехались при изменении схемы.
@@ -23,6 +26,7 @@ var tripColumns = []string{
 	colStatus,
 	"started_at",
 	"finished_at",
+	colLastPositionAt,
 }
 
 func scanTrip(row pgx.Row) (trip.Trip, error) {
@@ -39,6 +43,7 @@ func scanTrip(row pgx.Row) (trip.Trip, error) {
 		&t.Status,
 		&t.StartedAt,
 		&t.FinishedAt,
+		&t.LastPositionAt,
 	)
 	if err != nil {
 		return trip.Trip{}, err
@@ -50,6 +55,10 @@ func scanTrip(row pgx.Row) (trip.Trip, error) {
 	if t.FinishedAt != nil {
 		finished := t.FinishedAt.UTC()
 		t.FinishedAt = &finished
+	}
+	if t.LastPositionAt != nil {
+		lastPos := t.LastPositionAt.UTC()
+		t.LastPositionAt = &lastPos
 	}
 	return t, nil
 }

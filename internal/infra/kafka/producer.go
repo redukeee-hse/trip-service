@@ -19,6 +19,7 @@ import (
 const (
 	EventTypeTripCompleted = "trip.completed"
 	contentTypeJSON        = "application/json"
+	defaultPublishTimeout  = 5 * time.Second
 )
 
 type publishMetrics interface {
@@ -35,12 +36,13 @@ type recordProducer interface {
 
 // Producer публикует события поездок (и позже DLQ-сообщения) в Kafka.
 type Producer struct {
-	client      recordProducer
-	eventsTopic string
-	metrics     publishMetrics
-	tracer      trace.Tracer
-	propagator  propagation.TextMapPropagator
-	now         func() time.Time
+	client         recordProducer
+	eventsTopic    string
+	metrics        publishMetrics
+	tracer         trace.Tracer
+	propagator     propagation.TextMapPropagator
+	now            func() time.Time
+	publishTimeout time.Duration
 }
 
 // NewProducer создаёт продюсер с подключением к брокерам.
@@ -70,12 +72,13 @@ func newProducerWithClient(
 	now func() time.Time,
 ) *Producer {
 	return &Producer{
-		client:      client,
-		eventsTopic: eventsTopic,
-		metrics:     metrics,
-		tracer:      tp.Tracer("github.com/redukeee-hse/avitoService/internal/infra/kafka"),
-		propagator:  prop,
-		now:         now,
+		client:         client,
+		eventsTopic:    eventsTopic,
+		metrics:        metrics,
+		tracer:         tp.Tracer("github.com/redukeee-hse/avitoService/internal/infra/kafka"),
+		propagator:     prop,
+		now:            now,
+		publishTimeout: defaultPublishTimeout,
 	}
 }
 
@@ -94,9 +97,12 @@ func (p *Producer) ProduceRaw(ctx context.Context, rec *kgo.Record) error {
 
 	InjectTrace(ctx, p.propagator, &rec.Headers)
 
+	pubCtx, cancel := context.WithTimeout(ctx, p.publishTimeout)
+	defer cancel()
+
 	start := time.Now()
-	err := p.client.ProduceSync(ctx, rec).FirstErr()
-	p.metrics.PublishDuration(ctx, rec.Topic, time.Since(start))
+	err := p.client.ProduceSync(pubCtx, rec).FirstErr()
+	p.metrics.PublishDuration(pubCtx, rec.Topic, time.Since(start))
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "kafka publish")

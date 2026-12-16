@@ -104,6 +104,38 @@ func TestUsecase_Execute_Success(t *testing.T) {
 	}
 }
 
+func TestUsecase_Execute_EventPublishErrorStillSucceeds(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	tx := NewMocktxManager(ctrl)
+	repo := NewMocktripRepository(ctrl)
+	metrics := NewMocktripMetrics(ctrl)
+	events := NewMocktripEventPublisher(ctrl)
+
+	id := uuid.New()
+	stored := activeTrip(id)
+	from := trip.StatusActive
+
+	runInTx(tx)
+	gomock.InOrder(
+		repo.EXPECT().GetByIDForUpdate(gomock.Any(), id).Return(stored, nil),
+		repo.EXPECT().Finish(gomock.Any(), id, wantFinishedAt).Return(nil),
+		repo.EXPECT().AddStatusHistory(gomock.Any(), id, &from, trip.StatusCompleted).Return(nil),
+	)
+	metrics.EXPECT().TripCompleted(gomock.Any()).Times(1)
+	events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).Return(context.DeadlineExceeded).Times(1)
+
+	got, err := finish.New(tx, repo, fixedClock, metrics, events, slog.New(slog.DiscardHandler)).
+		Execute(context.Background(), id)
+	if err != nil {
+		t.Fatalf("event publish failure must not fail finish response, got err: %v", err)
+	}
+	if got.Status != trip.StatusCompleted {
+		t.Errorf("Status = %q, want %q", got.Status, trip.StatusCompleted)
+	}
+}
+
 func TestUsecase_Execute_Errors(t *testing.T) {
 	t.Parallel()
 

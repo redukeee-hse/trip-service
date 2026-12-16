@@ -29,21 +29,21 @@ func samplePos(tripID uuid.UUID, id int64) trip.Position {
 func TestHub_MultipleSubscribersReceivePositions(t *testing.T) {
 	t.Parallel()
 
-	hub := positionstream.NewHub(0) // проверка дефолтного буфера
+	hub := positionstream.NewHub(0)
 	defer hub.Close()
 
 	tripID := uuid.New()
 	otherTripID := uuid.New()
 
-	ch1, unsub1, ok := hub.Subscribe(tripID)
+	ch1, _, unsub1, ok := hub.Subscribe(tripID)
 	require.True(t, ok)
 	defer unsub1()
 
-	ch2, unsub2, ok := hub.Subscribe(tripID)
+	ch2, _, unsub2, ok := hub.Subscribe(tripID)
 	require.True(t, ok)
 	defer unsub2()
 
-	otherCh, unsubOther, ok := hub.Subscribe(otherTripID)
+	otherCh, _, unsubOther, ok := hub.Subscribe(otherTripID)
 	require.True(t, ok)
 	defer unsubOther()
 
@@ -70,32 +70,41 @@ func TestHub_SlowSubscriberDisconnectedWithoutBlockingFast(t *testing.T) {
 
 	tripID := uuid.New()
 
-	slowCh, unsubSlow, ok := hub.Subscribe(tripID)
+	slowCh, slowDone, unsubSlow, ok := hub.Subscribe(tripID)
 	require.True(t, ok)
 	defer unsubSlow()
 
-	fastCh, unsubFast, ok := hub.Subscribe(tripID)
+	fastCh, fastDone, unsubFast, ok := hub.Subscribe(tripID)
 	require.True(t, ok)
 	defer unsubFast()
 
-	// Заполняем буфер slowCh (2 элемента), fastCh успевает вычитывать.
 	hub.Publish(samplePos(tripID, 1))
 	require.Equal(t, int64(1), (<-fastCh).ID)
 
 	hub.Publish(samplePos(tripID, 2))
 	require.Equal(t, int64(2), (<-fastCh).ID)
 
-	// 3-я публикация переполняет slowCh -> slowCh закрывается, fastCh получает позицию.
+	// 3-я публикация переполняет slowCh -> slowDone и slowCh закрываются,
+	// fastCh продолжает получать позиции.
 	hub.Publish(samplePos(tripID, 3))
 	require.Equal(t, int64(3), (<-fastCh).ID)
 
-	// Вычитываем 2 буферизованные позиции из slowCh, затем канал должен быть закрыт.
+	select {
+	case <-slowDone:
+	default:
+		t.Fatal("expected slowDone to be closed immediately on overflow")
+	}
+	select {
+	case <-fastDone:
+		t.Fatal("fastDone must remain open")
+	default:
+	}
+
 	require.Equal(t, int64(1), (<-slowCh).ID)
 	require.Equal(t, int64(2), (<-slowCh).ID)
 	_, open := <-slowCh
 	require.False(t, open)
 
-	// Повторный unsubSlow не должен паниковать (double close).
 	require.NotPanics(t, unsubSlow)
 }
 
@@ -108,24 +117,29 @@ func TestHub_CloseTripClosesOnlyThatTrip(t *testing.T) {
 	tripA := uuid.New()
 	tripB := uuid.New()
 
-	chA, unsubA, ok := hub.Subscribe(tripA)
+	chA, doneA, unsubA, ok := hub.Subscribe(tripA)
 	require.True(t, ok)
 	defer unsubA()
 
-	chB, unsubB, ok := hub.Subscribe(tripB)
+	chB, doneB, unsubB, ok := hub.Subscribe(tripB)
 	require.True(t, ok)
 	defer unsubB()
 
 	hub.CloseTrip(tripA)
 
+	<-doneA
 	_, open := <-chA
 	require.False(t, open)
 
-	// Повторный unsubA и повторный CloseTrip безопасны.
+	select {
+	case <-doneB:
+		t.Fatal("doneB must remain open")
+	default:
+	}
+
 	require.NotPanics(t, unsubA)
 	require.NotPanics(t, func() { hub.CloseTrip(tripA) })
 
-	// tripB продолжает работать.
 	hub.Publish(samplePos(tripB, 42))
 	require.Equal(t, int64(42), (<-chB).ID)
 }
@@ -136,25 +150,24 @@ func TestHub_CloseStopsAllAndRejectsNewSubscriptions(t *testing.T) {
 	hub := positionstream.NewHub(4)
 	tripID := uuid.New()
 
-	ch, unsub, ok := hub.Subscribe(tripID)
+	ch, done, unsub, ok := hub.Subscribe(tripID)
 	require.True(t, ok)
 
 	hub.Close()
 
+	<-done
 	_, open := <-ch
 	require.False(t, open)
 
-	// Идемпотентность unsub и Close.
 	require.NotPanics(t, unsub)
 	require.NotPanics(t, hub.Close)
 
-	// Новые подписки после Close отклоняются.
-	ch2, unsub2, ok := hub.Subscribe(tripID)
+	ch2, done2, unsub2, ok := hub.Subscribe(tripID)
 	require.False(t, ok)
 	require.Nil(t, ch2)
+	require.Nil(t, done2)
 	require.NotPanics(t, unsub2)
 
-	// Publish после Close не паникует.
 	require.NotPanics(t, func() { hub.Publish(samplePos(tripID, 1)) })
 }
 
@@ -169,7 +182,7 @@ func TestHub_ConcurrentPublishSubscribeUnsubscribe(t *testing.T) {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
-			ch, unsub, ok := hub.Subscribe(tripID)
+			ch, _, unsub, ok := hub.Subscribe(tripID)
 			if !ok {
 				return
 			}

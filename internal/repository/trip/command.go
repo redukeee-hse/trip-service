@@ -7,10 +7,20 @@ import (
 	"github.com/google/uuid"
 )
 
-// CommandProcessed проверяет, была ли команда с таким command_id уже обработана.
+// CommandProcessed сериализует обработку одного command_id в рамках текущей
+// транзакции через pg_advisory_xact_lock и проверяет, была ли команда уже обработана.
 func (r *Repository) CommandProcessed(ctx context.Context, commandID uuid.UUID) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.queryTimeout)
 	defer cancel()
+
+	if _, err := r.db.Executor(ctx).Exec(
+		ctx,
+		"SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+		commandID.String(),
+	); err != nil {
+		return false, fmt.Errorf("lock command: %w", err)
+	}
+
 	query, args, err := r.sb.Select("1").
 		From("processed_commands").
 		Where("command_id = ?", commandID).

@@ -15,6 +15,7 @@ func TestTripRoundTrip(t *testing.T) {
 	t.Parallel()
 
 	started := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	lastPos := started.Add(10 * time.Minute)
 	finished := started.Add(15 * time.Minute)
 
 	cases := []struct {
@@ -35,17 +36,18 @@ func TestTripRoundTrip(t *testing.T) {
 			},
 		},
 		{
-			name: "completed with finished_at",
+			name: "completed with finished_at and last_position_at",
 			in: trip.Trip{
-				ID:         uuid.New(),
-				UserID:     uuid.New(),
-				DriverID:   uuid.New(),
-				StartPoint: trip.Coordinates{Latitude: 55.75, Longitude: 37.61},
-				EndPoint:   trip.Coordinates{Latitude: 55.76, Longitude: 37.62},
-				Price:      500,
-				Status:     trip.StatusCompleted,
-				StartedAt:  started,
-				FinishedAt: &finished,
+				ID:             uuid.New(),
+				UserID:         uuid.New(),
+				DriverID:       uuid.New(),
+				StartPoint:     trip.Coordinates{Latitude: 55.75, Longitude: 37.61},
+				EndPoint:       trip.Coordinates{Latitude: 55.76, Longitude: 37.62},
+				Price:          500,
+				Status:         trip.StatusCompleted,
+				StartedAt:      started,
+				FinishedAt:     &finished,
+				LastPositionAt: &lastPos,
 			},
 		},
 		{
@@ -70,6 +72,9 @@ func TestTripRoundTrip(t *testing.T) {
 			if tc.in.FinishedAt == nil && pb.GetFinishedAt() != nil {
 				t.Errorf("nil FinishedAt must map to nil Timestamp, got %v", pb.GetFinishedAt())
 			}
+			if tc.in.LastPositionAt == nil && pb.GetLastPositionAt() != nil {
+				t.Errorf("nil LastPositionAt must map to nil Timestamp, got %v", pb.GetLastPositionAt())
+			}
 
 			got, err := tripproto.TripFromProto(pb)
 			if err != nil {
@@ -89,6 +94,12 @@ func TestTripRoundTrip(t *testing.T) {
 			}
 			if got.FinishedAt != nil && !got.FinishedAt.Equal(*tc.in.FinishedAt) {
 				t.Errorf("FinishedAt = %v, want %v", *got.FinishedAt, *tc.in.FinishedAt)
+			}
+			if (got.LastPositionAt == nil) != (tc.in.LastPositionAt == nil) {
+				t.Fatalf("LastPositionAt nil mismatch: got %v, want %v", got.LastPositionAt, tc.in.LastPositionAt)
+			}
+			if got.LastPositionAt != nil && !got.LastPositionAt.Equal(*tc.in.LastPositionAt) {
+				t.Errorf("LastPositionAt = %v, want %v", *got.LastPositionAt, *tc.in.LastPositionAt)
 			}
 		})
 	}

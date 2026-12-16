@@ -23,7 +23,7 @@ func TestProducer_PublishDLQ_SetsAllRequiredHeaders(t *testing.T) {
 	p := newProducerWithClient(fake, "trip.events.v1", metrics, tp, propagation.TraceContext{}, func() time.Time { return now })
 
 	orig := DLQRecord{
-		Topic:     "trip.commands.v1",
+		Topic:     testCommandsTopic,
 		Partition: 2,
 		Offset:    99,
 		Key:       []byte("driver-1"),

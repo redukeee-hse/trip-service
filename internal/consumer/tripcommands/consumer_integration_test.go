@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -166,22 +167,54 @@ func TestConsumer_CreateTripEndToEnd(t *testing.T) {
 	if tripsCount != 2 || cmdsCount != 2 {
 		t.Fatalf("trips=%d, processed_commands=%d, want 2 and 2", tripsCount, cmdsCount)
 	}
+
+	// 6. Конкурентный дубль одного command_id (имитация одновременной доставки из разных партиций):
+	// оба вызова должны завершиться без ошибки и без попадания в DLQ, создав ровно 1 поездку.
+	cmdID3, userID3, driverID3 := uuid.New(), uuid.New(), uuid.New()
+	payload3 := mustMarshalCommand(t, cmdID3, userID3, driverID3)
+	dupMsg := kafka.Message{
+		Topic:     commandsTopic,
+		Partition: 0,
+		Offset:    100,
+		Key:       []byte(driverID3.String()),
+		Value:     payload3,
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- handler.Handle(ctx, dupMsg)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for herr := range errs {
+		if herr != nil {
+			t.Fatalf("concurrent duplicate Handle returned error: %v", herr)
+		}
+	}
+
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM trips WHERE driver_id = $1", driverID3).Scan(&tripsCount); err != nil {
+		t.Fatalf("count trips for driverID3: %v", err)
+	}
+	if tripsCount != 1 {
+		t.Fatalf("concurrent duplicate created %d trips, want 1", tripsCount)
+	}
 }
 
 func mustMarshalCommand(t *testing.T, cmdID, userID, driverID uuid.UUID) []byte {
 	t.Helper()
-	type point struct {
-		Lat float64 `json:"latitude"`
-		Lon float64 `json:"longitude"`
-	}
-	b, err := json.Marshal(map[string]any{
-		"command_id":  cmdID.String(),
-		"user_id":     userID.String(),
-		"driver_id":   driverID.String(),
-		"start_point": point{Lat: 59.9398, Lon: 30.3146},
-		"end_point":   point{Lat: 59.9290, Lon: 30.3626},
-		"price":       1450,
-		"issued_at":   time.Now().UTC().Format(time.RFC3339),
+	b, err := json.Marshal(testCommandPayload{
+		CommandID:  cmdID.String(),
+		UserID:     userID.String(),
+		DriverID:   driverID.String(),
+		StartPoint: &testCommandPoint{Latitude: ptr(59.9398), Longitude: ptr(30.3146)},
+		EndPoint:   &testCommandPoint{Latitude: ptr(59.9290), Longitude: ptr(30.3626)},
+		Price:      ptr(int64(1450)),
+		IssuedAt:   time.Now().UTC().Format(time.RFC3339),
 	})
 	if err != nil {
 		t.Fatalf("marshal command: %v", err)

@@ -14,5 +14,5 @@ type tripGetter interface {
 }
 
 type positionSubscriber interface {
-	Subscribe(tripID uuid.UUID) (<-chan trip.Position, func(), bool)
+	Subscribe(tripID uuid.UUID) (<-chan trip.Position, <-chan struct{}, func(), bool)
 }

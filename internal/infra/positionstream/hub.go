@@ -14,13 +14,23 @@ import (
 // медленный клиент отключается, не тормозя остальных и не копя память.
 const DefaultBufferSize = 16
 
-// Hub хранит открытые каналы подписчиков по trip_id.
+type subscriber struct {
+	ch   chan trip.Position
+	done chan struct{}
+}
+
+func (s *subscriber) close() {
+	close(s.done)
+	close(s.ch)
+}
+
+// Hub хранит открытые подписки по trip_id.
 type Hub struct {
 	bufSize int
 
 	mu     sync.Mutex
 	closed bool
-	subs   map[uuid.UUID]map[chan trip.Position]struct{}
+	subs   map[uuid.UUID]map[*subscriber]struct{}
 }
 
 func NewHub(bufSize int) *Hub {
@@ -29,40 +39,49 @@ func NewHub(bufSize int) *Hub {
 	}
 	return &Hub{
 		bufSize: bufSize,
-		subs:    make(map[uuid.UUID]map[chan trip.Position]struct{}),
+		subs:    make(map[uuid.UUID]map[*subscriber]struct{}),
 	}
 }
 
 // Subscribe подписывает клиента на координаты поездки.
-// Возвращает канал (только на чтение), идемпотентную функцию отписки unsubscribe
-// и ok=false, если Hub уже остановлен (Close).
-func (h *Hub) Subscribe(tripID uuid.UUID) (<-chan trip.Position, func(), bool) {
+// Возвращает:
+//   - канал координат (только на чтение),
+//   - сигнал завершения done (закрывается при переполнении буфера, CloseTrip, Close или unsubscribe,
+//     чтобы прервать даже заблокированный stream.Send),
+//   - идемпотентную функцию отписки unsubscribe,
+//   - ok=false, если Hub уже остановлен (Close).
+func (h *Hub) Subscribe(tripID uuid.UUID) (<-chan trip.Position, <-chan struct{}, func(), bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	if h.closed {
-		return nil, func() {}, false
+		return nil, nil, func() {}, false
 	}
 
-	ch := make(chan trip.Position, h.bufSize)
-	if h.subs[tripID] == nil {
-		h.subs[tripID] = make(map[chan trip.Position]struct{})
+	sub := &subscriber{
+		ch:   make(chan trip.Position, h.bufSize),
+		done: make(chan struct{}),
 	}
-	h.subs[tripID][ch] = struct{}{}
+	if h.subs[tripID] == nil {
+		h.subs[tripID] = make(map[*subscriber]struct{})
+	}
+	h.subs[tripID][sub] = struct{}{}
 
 	unsubscribe := func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		if _, ok := h.subs[tripID][ch]; ok {
-			delete(h.subs[tripID], ch)
-			if len(h.subs[tripID]) == 0 {
-				delete(h.subs, tripID)
+		if subs, ok := h.subs[tripID]; ok {
+			if _, exists := subs[sub]; exists {
+				delete(subs, sub)
+				if len(subs) == 0 {
+					delete(h.subs, tripID)
+				}
+				sub.close()
 			}
-			close(ch)
 		}
 	}
 
-	return ch, unsubscribe, true
+	return sub.ch, sub.done, unsubscribe, true
 }
 
 // Publish рассылает новую координату всем подписчикам pos.TripID.
@@ -75,12 +94,12 @@ func (h *Hub) Publish(pos trip.Position) {
 		return
 	}
 
-	for ch := range subs {
+	for sub := range subs {
 		select {
-		case ch <- pos:
+		case sub.ch <- pos:
 		default:
-			delete(subs, ch)
-			close(ch)
+			delete(subs, sub)
+			sub.close()
 		}
 	}
 	if len(subs) == 0 {
@@ -99,8 +118,8 @@ func (h *Hub) CloseTrip(tripID uuid.UUID) {
 	}
 	delete(h.subs, tripID)
 
-	for ch := range subs {
-		close(ch)
+	for sub := range subs {
+		sub.close()
 	}
 }
 
@@ -116,8 +135,8 @@ func (h *Hub) Close() {
 	h.closed = true
 
 	for _, subs := range h.subs {
-		for ch := range subs {
-			close(ch)
+		for sub := range subs {
+			sub.close()
 		}
 	}
 	clear(h.subs)

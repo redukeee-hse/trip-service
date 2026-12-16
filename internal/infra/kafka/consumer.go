@@ -31,10 +31,17 @@ type MessageHandler interface {
 	Handle(ctx context.Context, msg Message) error
 }
 
+// recordCommitter — минимальный интерфейс для ручного коммита оффсетов
+// (удобно подменять в unit-тестах без реального брокера).
+type recordCommitter interface {
+	CommitRecords(ctx context.Context, rs ...*kgo.Record) error
+}
+
 // Consumer читает топик команд в consumer-группе с ручным коммитом оффсетов
 // и независимой параллельной обработкой партиций (внутри партиции — по порядку).
 type Consumer struct {
 	client     *kgo.Client
+	committer  recordCommitter
 	adm        *kadm.Client
 	topic      string
 	group      string
@@ -43,8 +50,10 @@ type Consumer struct {
 	propagator propagation.TextMapPropagator
 	log        *slog.Logger
 
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel     context.CancelFunc
+	workCtx    context.Context
+	workCancel context.CancelFunc
+	done       chan struct{}
 
 	mu         sync.Mutex
 	partitions map[string]*partitionWorker
@@ -55,8 +64,52 @@ func partitionKey(topic string, partition int32) string {
 }
 
 type partitionWorker struct {
-	ch   chan *kgo.Record
-	done chan struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
+	ch       chan *kgo.Record
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	done     chan struct{}
+}
+
+func newPartitionWorker(parent context.Context) *partitionWorker {
+	ctx, cancel := context.WithCancel(parent)
+	return &partitionWorker{
+		ctx:    ctx,
+		cancel: cancel,
+		ch:     make(chan *kgo.Record, 64),
+		stopCh: make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+}
+
+// stop сигнализирует воркеру прекратить брать новые сообщения из очереди
+// (уже начатое сообщение доработает до конца или отмены w.ctx).
+// Канал ch не закрывается, поэтому конкурентный enqueue никогда не словит
+// send on closed channel.
+func (w *partitionWorker) stop() {
+	w.stopOnce.Do(func() {
+		close(w.stopCh)
+	})
+}
+
+// enqueue безопасно передаёт запись воркеру партиции, не паникуя при отзыве.
+func (w *partitionWorker) enqueue(ctx context.Context, rec *kgo.Record) bool {
+	select {
+	case <-w.stopCh:
+		return false
+	case <-ctx.Done():
+		return false
+	default:
+	}
+	select {
+	case w.ch <- rec:
+		return true
+	case <-w.stopCh:
+		return false
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // NewConsumer создаёт consumer с выключенным автокоммитом (at-least-once).
@@ -69,6 +122,7 @@ func NewConsumer(
 	prop propagation.TextMapPropagator,
 	log *slog.Logger,
 ) (*Consumer, error) {
+	workCtx, workCancel := context.WithCancel(context.Background())
 	c := &Consumer{
 		topic:      topic,
 		group:      group,
@@ -76,6 +130,8 @@ func NewConsumer(
 		tracer:     tp.Tracer("github.com/redukeee-hse/avitoService/internal/infra/kafka"),
 		propagator: prop,
 		log:        log,
+		workCtx:    workCtx,
+		workCancel: workCancel,
 		partitions: make(map[string]*partitionWorker),
 	}
 
@@ -84,14 +140,17 @@ func NewConsumer(
 		kgo.ConsumerGroup(group),
 		kgo.ConsumeTopics(topic),
 		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),
 		kgo.OnPartitionsAssigned(c.onAssigned),
 		kgo.OnPartitionsRevoked(c.onRevoked),
 		kgo.OnPartitionsLost(c.onRevoked),
 	)
 	if err != nil {
+		workCancel()
 		return nil, fmt.Errorf("kafka consumer client: %w", err)
 	}
 	c.client = client
+	c.committer = client
 	c.adm = kadm.NewClient(client)
 	return c, nil
 }
@@ -108,17 +167,32 @@ func (c *Consumer) Start() {
 }
 
 // Stop мягко останавливает консьюмер: прекращает чтение новых пачек,
-// дожидается завершения текущих сообщений по партициям и закрывает клиент.
+// дорабатывает только уже начатые команды в пределах дедлайна ctx
+// и закрывает клиент.
 func (c *Consumer) Stop(ctx context.Context) error {
 	if c.cancel == nil {
+		c.workCancel()
+		if c.client != nil {
+			c.client.Close()
+		}
 		return nil
 	}
+	// По истечении дедлайна ctx отменяем контекст всех in-flight команд,
+	// чтобы onRevoked/stopAllWorkers не подвесили client.Close().
+	stopAfter := context.AfterFunc(ctx, c.workCancel)
+	defer stopAfter()
+
 	c.cancel()
 	select {
 	case <-c.done:
 	case <-ctx.Done():
+		c.workCancel()
+		<-c.done
 	}
-	c.client.Close()
+	c.workCancel()
+	if c.client != nil {
+		c.client.Close()
+	}
 	return ctx.Err()
 }
 
@@ -152,6 +226,7 @@ func (c *Consumer) run(ctx context.Context) {
 	for {
 		fetches := c.client.PollFetches(ctx)
 		if ctx.Err() != nil {
+			c.client.AllowRebalance()
 			return
 		}
 		fetches.EachError(func(topic string, partition int32, err error) {
@@ -164,18 +239,21 @@ func (c *Consumer) run(ctx context.Context) {
 				slog.Any("error", err))
 		})
 		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-			w := c.getWorker(partitionKey(p.Topic, p.Partition))
-			if w == nil {
-				return
-			}
-			for _, rec := range p.Records {
-				select {
-				case w.ch <- rec:
-				case <-ctx.Done():
-					return
-				}
-			}
+			c.dispatchRecords(ctx, p.Topic, p.Partition, p.Records)
 		})
+		c.client.AllowRebalance()
+	}
+}
+
+func (c *Consumer) dispatchRecords(ctx context.Context, topic string, partition int32, records []*kgo.Record) {
+	w := c.getWorker(partitionKey(topic, partition))
+	if w == nil {
+		return
+	}
+	for _, rec := range records {
+		if !w.enqueue(ctx, rec) {
+			return
+		}
 	}
 }
 
@@ -188,17 +266,14 @@ func (c *Consumer) onAssigned(_ context.Context, _ *kgo.Client, assigned map[str
 			if _, exists := c.partitions[tp]; exists {
 				continue
 			}
-			w := &partitionWorker{
-				ch:   make(chan *kgo.Record, 64),
-				done: make(chan struct{}),
-			}
+			w := newPartitionWorker(c.workCtx)
 			c.partitions[tp] = w
 			go c.consumePartition(w)
 		}
 	}
 }
 
-func (c *Consumer) onRevoked(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
+func (c *Consumer) onRevoked(ctx context.Context, _ *kgo.Client, revoked map[string][]int32) {
 	var workers []*partitionWorker
 	c.mu.Lock()
 	for topic, parts := range revoked {
@@ -206,7 +281,7 @@ func (c *Consumer) onRevoked(_ context.Context, _ *kgo.Client, revoked map[strin
 			tp := partitionKey(topic, p)
 			if w, ok := c.partitions[tp]; ok {
 				delete(c.partitions, tp)
-				close(w.ch)
+				w.stop()
 				workers = append(workers, w)
 			}
 		}
@@ -214,7 +289,13 @@ func (c *Consumer) onRevoked(_ context.Context, _ *kgo.Client, revoked map[strin
 	c.mu.Unlock()
 
 	for _, w := range workers {
-		<-w.done
+		select {
+		case <-w.done:
+		case <-ctx.Done():
+			w.cancel()
+			<-w.done
+		}
+		w.cancel()
 	}
 }
 
@@ -223,13 +304,14 @@ func (c *Consumer) stopAllWorkers() {
 	workers := make([]*partitionWorker, 0, len(c.partitions))
 	for tp, w := range c.partitions {
 		delete(c.partitions, tp)
-		close(w.ch)
+		w.stop()
 		workers = append(workers, w)
 	}
 	c.mu.Unlock()
 
 	for _, w := range workers {
 		<-w.done
+		w.cancel()
 	}
 }
 
@@ -241,13 +323,28 @@ func (c *Consumer) getWorker(tp string) *partitionWorker {
 
 func (c *Consumer) consumePartition(w *partitionWorker) {
 	defer close(w.done)
-	for rec := range w.ch {
-		c.processRecord(rec)
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		default:
+		}
+		select {
+		case <-w.stopCh:
+			return
+		case rec := <-w.ch:
+			if !c.processRecord(w.ctx, rec) {
+				// Останавливаем обработку этой партиции на первом незавершённом оффсете,
+				// чтобы успешный коммит N+1 не перескочил через проблемное сообщение N.
+				w.stop()
+				return
+			}
+		}
 	}
 }
 
-func (c *Consumer) processRecord(rec *kgo.Record) {
-	ctx := ExtractTrace(context.Background(), c.propagator, rec.Headers)
+func (c *Consumer) processRecord(parent context.Context, rec *kgo.Record) bool {
+	ctx := ExtractTrace(parent, c.propagator, rec.Headers)
 	ctx, span := c.tracer.Start(ctx, "kafka.consume",
 		trace.WithSpanKind(trace.SpanKindConsumer),
 		trace.WithAttributes(
@@ -273,10 +370,10 @@ func (c *Consumer) processRecord(rec *kgo.Record) {
 			slog.Int("partition", int(rec.Partition)),
 			slog.Int64("offset", rec.Offset),
 			slog.Any("error", err))
-		return
+		return false
 	}
 
-	if err := c.client.CommitRecords(ctx, rec); err != nil {
+	if err := c.committer.CommitRecords(ctx, rec); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "commit offset")
 		c.log.ErrorContext(ctx, "commit kafka offset failed",
@@ -284,5 +381,7 @@ func (c *Consumer) processRecord(rec *kgo.Record) {
 			slog.Int("partition", int(rec.Partition)),
 			slog.Int64("offset", rec.Offset),
 			slog.Any("error", err))
+		return false
 	}
+	return true
 }

@@ -82,13 +82,14 @@ func (m *MockpositionSubscriber) EXPECT() *MockpositionSubscriberMockRecorder {
 }
 
 // Subscribe mocks base method.
-func (m *MockpositionSubscriber) Subscribe(tripID uuid.UUID) (<-chan trip.Position, func(), bool) {
+func (m *MockpositionSubscriber) Subscribe(tripID uuid.UUID) (<-chan trip.Position, <-chan struct{}, func(), bool) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "Subscribe", tripID)
 	ret0, _ := ret[0].(<-chan trip.Position)
-	ret1, _ := ret[1].(func())
-	ret2, _ := ret[2].(bool)
-	return ret0, ret1, ret2
+	ret1, _ := ret[1].(<-chan struct{})
+	ret2, _ := ret[2].(func())
+	ret3, _ := ret[3].(bool)
+	return ret0, ret1, ret2, ret3
 }
 
 // Subscribe indicates an expected call of Subscribe.

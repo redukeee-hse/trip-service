@@ -32,13 +32,13 @@ type CreateTripCommand struct {
 	DriverID   string         `json:"driver_id"`
 	StartPoint *commandCoords `json:"start_point"`
 	EndPoint   *commandCoords `json:"end_point"`
-	Price      int64          `json:"price"`
-	IssuedAt   time.Time      `json:"issued_at"`
+	Price      *int64         `json:"price"`
+	IssuedAt   *time.Time     `json:"issued_at"`
 }
 
 type commandCoords struct {
-	Latitude  float64 `json:"latitude"`
-	Longitude float64 `json:"longitude"`
+	Latitude  *float64 `json:"latitude"`
+	Longitude *float64 `json:"longitude"`
 }
 
 // Handler обрабатывает команды создания поездки из Kafka.
@@ -145,17 +145,23 @@ func parseCommand(data []byte) (uuid.UUID, trip.Trip, error) {
 	if err != nil {
 		return uuid.Nil, trip.Trip{}, fmt.Errorf("invalid driver_id: %w", err)
 	}
-	if cmd.StartPoint == nil {
-		return uuid.Nil, trip.Trip{}, errors.New("start_point is required")
+	if cmd.StartPoint == nil || cmd.StartPoint.Latitude == nil || cmd.StartPoint.Longitude == nil {
+		return uuid.Nil, trip.Trip{}, errors.New("start_point latitude and longitude are required")
 	}
-	if cmd.EndPoint == nil {
-		return uuid.Nil, trip.Trip{}, errors.New("end_point is required")
+	if cmd.EndPoint == nil || cmd.EndPoint.Latitude == nil || cmd.EndPoint.Longitude == nil {
+		return uuid.Nil, trip.Trip{}, errors.New("end_point latitude and longitude are required")
+	}
+	if cmd.Price == nil {
+		return uuid.Nil, trip.Trip{}, errors.New("price is required")
+	}
+	if cmd.IssuedAt == nil || cmd.IssuedAt.IsZero() {
+		return uuid.Nil, trip.Trip{}, errors.New("issued_at is required")
 	}
 	return commandID, trip.Trip{
 		UserID:     userID,
 		DriverID:   driverID,
-		StartPoint: trip.Coordinates{Latitude: cmd.StartPoint.Latitude, Longitude: cmd.StartPoint.Longitude},
-		EndPoint:   trip.Coordinates{Latitude: cmd.EndPoint.Latitude, Longitude: cmd.EndPoint.Longitude},
-		Price:      cmd.Price,
+		StartPoint: trip.Coordinates{Latitude: *cmd.StartPoint.Latitude, Longitude: *cmd.StartPoint.Longitude},
+		EndPoint:   trip.Coordinates{Latitude: *cmd.EndPoint.Latitude, Longitude: *cmd.EndPoint.Longitude},
+		Price:      *cmd.Price,
 	}, nil
 }

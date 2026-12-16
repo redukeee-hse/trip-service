@@ -17,15 +17,21 @@ import (
 )
 
 type fakeRecordProducer struct {
-	got []*kgo.Record
-	err error
+	got       []*kgo.Record
+	err       error
+	blockWait bool
 }
 
-func (f *fakeRecordProducer) ProduceSync(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
+func (f *fakeRecordProducer) ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults {
 	f.got = append(f.got, rs...)
+	err := f.err
+	if f.blockWait {
+		<-ctx.Done()
+		err = ctx.Err()
+	}
 	res := make(kgo.ProduceResults, 0, len(rs))
 	for _, r := range rs {
-		res = append(res, kgo.ProduceResult{Record: r, Err: f.err})
+		res = append(res, kgo.ProduceResult{Record: r, Err: err})
 	}
 	return res
 }
@@ -129,6 +135,32 @@ func TestProducer_TripCompleted_Error(t *testing.T) {
 	err := p.TripCompleted(context.Background(), trip.Trip{ID: uuid.New()})
 	if err == nil {
 		t.Fatal("expected error, got nil")
+	}
+	if len(metrics.events) != 1 || metrics.events[0] != "trip.completed:error" {
+		t.Errorf("metrics.events = %v, want [trip.completed:error]", metrics.events)
+	}
+}
+
+func TestProducer_ProduceRaw_AppliesTimeoutWithoutDeadline(t *testing.T) {
+	t.Parallel()
+
+	tp := sdktrace.NewTracerProvider()
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	fake := &fakeRecordProducer{blockWait: true}
+	metrics := &fakePublishMetrics{}
+	p := newProducerWithClient(fake, "trip.events.v1", metrics, tp, propagation.TraceContext{}, time.Now)
+	p.publishTimeout = 50 * time.Millisecond
+
+	start := time.Now()
+	err := p.TripCompleted(context.Background(), trip.Trip{ID: uuid.New()})
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("publish waited too long: %v", elapsed)
 	}
 	if len(metrics.events) != 1 || metrics.events[0] != "trip.completed:error" {
 		t.Errorf("metrics.events = %v, want [trip.completed:error]", metrics.events)
