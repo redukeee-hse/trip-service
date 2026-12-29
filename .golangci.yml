@@ -82,6 +82,14 @@ linters:
               desc: транспорт ходит в usecase, а не в репозиторий
             - pkg: github.com/redukeee-hse/avitoService/internal/infra
               desc: транспорт не знает про инфраструктуру
+        grpc:
+          files:
+            - "**/internal/grpc/**"
+          deny:
+            - pkg: github.com/redukeee-hse/avitoService/internal/repository
+              desc: транспорт ходит в usecase, а не в репозиторий
+            - pkg: github.com/redukeee-hse/avitoService/internal/infra
+              desc: транспорт не знает про инфраструктуру
 
     # Запрещает обращения через идентификатор с подчёркиванием, поэтому пакеты
     # называем без snake_case: internal/adapter/http, а не internal/adapter/http_server.

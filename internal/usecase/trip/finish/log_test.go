@@ -44,6 +44,7 @@ func TestUsecase_Execute_LogsTripCompleted(t *testing.T) {
 	tx := NewMocktxManager(ctrl)
 	repo := NewMocktripRepository(ctrl)
 	metrics := NewMocktripMetrics(ctrl)
+	events := NewMocktripEventPublisher(ctrl)
 
 	id := uuid.New()
 	from := trip.StatusActive
@@ -52,11 +53,12 @@ func TestUsecase_Execute_LogsTripCompleted(t *testing.T) {
 	repo.EXPECT().Finish(gomock.Any(), id, wantFinishedAt).Return(nil)
 	repo.EXPECT().AddStatusHistory(gomock.Any(), id, &from, trip.StatusCompleted).Return(nil)
 	metrics.EXPECT().TripCompleted(gomock.Any())
+	events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).Return(nil)
 
 	var buf bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&buf, nil))
 
-	if _, err := finish.New(tx, repo, fixedClock, metrics, log).Execute(context.Background(), id); err != nil {
+	if _, err := finish.New(tx, repo, fixedClock, metrics, events, log).Execute(context.Background(), id); err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 
@@ -81,6 +83,7 @@ func TestUsecase_Execute_NoLogOnError(t *testing.T) {
 	tx := NewMocktxManager(ctrl)
 	repo := NewMocktripRepository(ctrl)
 	metrics := NewMocktripMetrics(ctrl)
+	events := NewMocktripEventPublisher(ctrl)
 
 	id := uuid.New()
 	completed := activeTrip(id)
@@ -91,11 +94,46 @@ func TestUsecase_Execute_NoLogOnError(t *testing.T) {
 	var buf bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&buf, nil))
 
-	_, err := finish.New(tx, repo, fixedClock, metrics, log).Execute(context.Background(), id)
+	_, err := finish.New(tx, repo, fixedClock, metrics, events, log).Execute(context.Background(), id)
 	if !errors.Is(err, trip.ErrTripCompleted) {
 		t.Fatalf("err = %v, want ErrTripCompleted", err)
 	}
 	if buf.Len() != 0 {
 		t.Errorf("при ошибке бизнес-событие не пишется, got %s", buf.String())
+	}
+}
+
+// Ошибка публикации в Kafka логируется Error, но не ломает завершение поездки.
+func TestUsecase_Execute_PublishErrorDoesNotFailFinish(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	tx := NewMocktxManager(ctrl)
+	repo := NewMocktripRepository(ctrl)
+	metrics := NewMocktripMetrics(ctrl)
+	events := NewMocktripEventPublisher(ctrl)
+
+	id := uuid.New()
+	from := trip.StatusActive
+	runInTx(tx)
+	repo.EXPECT().GetByIDForUpdate(gomock.Any(), id).Return(activeTrip(id), nil)
+	repo.EXPECT().Finish(gomock.Any(), id, wantFinishedAt).Return(nil)
+	repo.EXPECT().AddStatusHistory(gomock.Any(), id, &from, trip.StatusCompleted).Return(nil)
+	metrics.EXPECT().TripCompleted(gomock.Any())
+	events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).Return(errors.New("broker down"))
+
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, nil))
+
+	got, err := finish.New(tx, repo, fixedClock, metrics, events, log).Execute(context.Background(), id)
+	if err != nil {
+		t.Fatalf("publish error must not fail Execute, got %v", err)
+	}
+	if got.Status != trip.StatusCompleted {
+		t.Errorf("Status = %q, want completed", got.Status)
+	}
+	records := logRecords(t, &buf)
+	if len(records) != 2 || records[1]["level"] != "ERROR" {
+		t.Errorf("expected INFO + ERROR log, got %s", buf.String())
 	}
 }

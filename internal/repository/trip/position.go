@@ -40,12 +40,12 @@ func (r *Repository) TouchLastPosition(ctx context.Context, tripID uuid.UUID, at
 
 	query, args, err := r.sb.
 		Update("trips").
-		Set("last_position_at", at).
+		Set(colLastPositionAt, at).
 		Set("updated_at", sq.Expr("statement_timestamp()")).
 		Where(sq.Eq{"id": tripID}).
 		Where(sq.Or{
-			sq.Eq{"last_position_at": nil},
-			sq.Lt{"last_position_at": at},
+			sq.Eq{colLastPositionAt: nil},
+			sq.Lt{colLastPositionAt: at},
 		}).
 		ToSql()
 	if err != nil {

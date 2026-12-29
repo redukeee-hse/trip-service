@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -50,12 +52,22 @@ func run() error {
 		log.Debug(".env not loaded", slog.String("error", envErr.Error()))
 	}
 
-	c.Positions.Start()
+	grpcLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.GRPCAddr)
+	if err != nil {
+		return errors.Join(fmt.Errorf("grpc listen %s: %w", cfg.GRPCAddr, err), c.Close(context.Background()))
+	}
 
-	serverErr := make(chan error, 1)
+	c.Positions.Start()
+	c.Consumer.Start()
+
+	serverErr := make(chan error, 2)
 	go func() {
 		log.Info("server started", slog.String("addr", cfg.Addr))
 		serverErr <- c.Server.ListenAndServe()
+	}()
+	go func() {
+		log.Info("grpc server started", slog.String("addr", cfg.GRPCAddr))
+		serverErr <- c.GRPCServer.Serve(grpcLis)
 	}()
 
 	var runErr error
@@ -63,7 +75,7 @@ func run() error {
 	case <-ctx.Done():
 		log.Info("shutdown signal received")
 	case err := <-serverErr:
-		if !errors.Is(err, http.ErrServerClosed) {
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			runErr = err
 		}
 	}
@@ -72,7 +84,7 @@ func run() error {
 }
 
 // shutdown останавливает сервис в пределах одного общего бюджета
-// SHUTDOWN_TIMEOUT: HTTP-сервер → сканер и воркеры → ресурсы.
+// SHUTDOWN_TIMEOUT: HTTP и gRPC серверы → сканер и воркеры → ресурсы.
 //
 // Контекст создаётся здесь, в момент остановки, а не при старте: иначе
 // таймер шёл бы с запуска сервиса и к сигналу уже истёк. И от контекста
@@ -86,8 +98,17 @@ func shutdown(c *container.Container, timeout time.Duration) error {
 		c.Logger.Warn("graceful shutdown timed out, closing forcibly", slog.String("error", err.Error()))
 		errs = append(errs, err, c.Server.Close())
 	}
+	c.CloseStreams()
+	if err := stopGRPC(ctx, c); err != nil {
+		c.Logger.Warn("grpc graceful stop timed out, stopping forcibly", slog.String("error", err.Error()))
+		errs = append(errs, err)
+	}
 	if err := c.Positions.Stop(ctx); err != nil {
 		c.Logger.Warn("position workers did not finish in time, stopped forcibly", slog.String("error", err.Error()))
+		errs = append(errs, err)
+	}
+	if err := c.Consumer.Stop(ctx); err != nil {
+		c.Logger.Warn("kafka consumer did not finish in time", slog.String("error", err.Error()))
 		errs = append(errs, err)
 	}
 	if err := c.Close(ctx); err != nil {
@@ -95,4 +116,20 @@ func shutdown(c *container.Container, timeout time.Duration) error {
 	}
 	c.Logger.Info("server stopped")
 	return errors.Join(errs...)
+}
+
+func stopGRPC(ctx context.Context, c *container.Container) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.GRPCServer.GracefulStop()
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		c.GRPCServer.Stop()
+		<-done
+		return ctx.Err()
+	}
 }

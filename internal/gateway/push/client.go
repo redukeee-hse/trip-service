@@ -1,108 +1,115 @@
-// Package push — гейтвей в Push Service по HTTP
-// (contracts/openapi/push-service.openapi.yaml).
+// Package push — гейтвей в Push Service по gRPC
+// (contracts/proto/push/v1/push.proto).
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
-)
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
-const (
-	sendPushPath        = "/api/v1/push"
-	kindRequestPosition = "REQUEST_POSITION"
+	pushv1 "github.com/redukeee-hse/avitoService/internal/generated/push/v1"
 )
-
-// pushRequest — тело POST /api/v1/push (схема PushRequest в контракте).
-type pushRequest struct {
-	RequestID   string            `json:"request_id"`
-	RecipientID uuid.UUID         `json:"recipient_id"`
-	Kind        string            `json:"kind"`
-	Data        map[string]string `json:"data,omitempty"`
-}
 
 type Client struct {
-	baseURL   string
-	http      *http.Client
-	transport *http.Transport
+	conn     *grpc.ClientConn
+	client   pushv1.PushServiceClient
+	timeout  time.Duration
+	duration metric.Float64Histogram
 }
 
-// New создаёт клиент со своим http.Client: у http.DefaultClient нет таймаута.
-// otelhttp даёт спан на каждый вызов и передаёт соседу traceparent.
-func New(baseURL string, timeout time.Duration, tp trace.TracerProvider, prop propagation.TextMapPropagator) *Client {
-	base, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		base = &http.Transport{}
+const meterName = "github.com/redukeee-hse/avitoService/internal/gateway/push"
+
+var durationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}
+
+// New создаёт gRPC-клиент Push Service. otelgrpc даёт спан на каждый вызов и
+// передаёт соседу traceparent в метаданных.
+func New(
+	addr string,
+	timeout time.Duration,
+	tp trace.TracerProvider,
+	mp metric.MeterProvider,
+	prop propagation.TextMapPropagator,
+	opts ...grpc.DialOption,
+) (*Client, error) {
+	duration, err := mp.Meter(meterName).Float64Histogram("rpc.client.duration",
+		metric.WithUnit("s"),
+		metric.WithDescription("Длительность исходящего gRPC-вызова."),
+		metric.WithExplicitBucketBoundaries(durationBuckets...))
+	if err != nil {
+		return nil, fmt.Errorf("rpc.client.duration: %w", err)
 	}
-	transport := base.Clone()
-	tracedTransport := otelhttp.NewTransport(transport,
-		otelhttp.WithTracerProvider(tp),
-		otelhttp.WithPropagators(prop),
-		// Длительность пишем своей метрикой tripgo.position_requests.duration.
-		otelhttp.WithMeterProvider(noop.NewMeterProvider()),
-		otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
-			return "push.RequestPosition"
-		}),
+
+	dialOpts := make([]grpc.DialOption, 0, len(opts)+2)
+	dialOpts = append(dialOpts,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler(
+			otelgrpc.WithTracerProvider(tp),
+			otelgrpc.WithPropagators(prop),
+			otelgrpc.WithMeterProvider(noop.NewMeterProvider()),
+		)),
 	)
-	return &Client{
-		baseURL:   strings.TrimRight(baseURL, "/"),
-		http:      &http.Client{Timeout: timeout, Transport: tracedTransport},
-		transport: transport,
+	dialOpts = append(dialOpts, opts...)
+
+	conn, err := grpc.NewClient(addr, dialOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("push client: %w", err)
 	}
+
+	return &Client{
+		conn:     conn,
+		client:   pushv1.NewPushServiceClient(conn),
+		timeout:  timeout,
+		duration: duration,
+	}, nil
 }
 
 // RequestPosition просит устройство водителя прислать координату. Одна
 // попытка. Ошибки: ErrRejected, ErrUnavailable или ошибка транспорта.
 func (c *Client) RequestPosition(ctx context.Context, tripID, driverID uuid.UUID) error {
-	body, err := json.Marshal(pushRequest{
-		RequestID:   uuid.NewString(),
-		RecipientID: driverID,
-		Kind:        kindRequestPosition,
-		Data:        map[string]string{"trip_id": tripID.String()},
-	})
-	if err != nil {
-		return fmt.Errorf("marshal push request: %w", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+sendPushPath, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("new request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
+	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("send push: %w", err)
-	}
-	// Дочитываем тело до конца, иначе соединение не вернётся в пул.
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
+	start := time.Now()
 
-	switch code := resp.StatusCode; {
-	case code == http.StatusAccepted:
+	_, err := c.client.SendPush(callCtx,
+		&pushv1.SendPushRequest{
+			RequestId:   uuid.NewString(),
+			RecipientId: driverID.String(),
+			Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
+			Data:        map[string]string{"trip_id": tripID.String()},
+		})
+
+	code := status.Code(err)
+	c.duration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(
+		attribute.String("rpc.method", pushv1.PushService_SendPush_FullMethodName),
+		attribute.String("rpc.grpc.status_code", code.String()),
+	))
+
+	if err == nil {
 		return nil
-	case code == http.StatusTooManyRequests, code >= 500:
-		return fmt.Errorf("push: status %d: %w", code, ErrUnavailable)
-	case code >= 400:
-		return fmt.Errorf("push: status %d: %w", code, ErrRejected)
+	}
+
+	switch code {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted:
+		return fmt.Errorf("request position (%s): %w", code, ErrUnavailable)
 	default:
-		return fmt.Errorf("push: unexpected status %d", code)
+		return fmt.Errorf("request position (%s): %w", code, ErrRejected)
 	}
 }
 
 // Close закрывает простаивающие соединения. Вызывается после остановки воркеров.
-func (c *Client) Close() {
-	c.transport.CloseIdleConnections()
+func (c *Client) Close() error {
+	return c.conn.Close()
 }

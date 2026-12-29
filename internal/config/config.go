@@ -11,6 +11,7 @@ import (
 
 type Config struct {
 	Addr              string
+	GRPCAddr          string
 	LogLvl            slog.Level
 	ShutdownTimeout   time.Duration
 	ReadHeaderTimeout time.Duration
@@ -22,6 +23,7 @@ type Config struct {
 	Telemetry         TelemetryConfig
 	Push              PushConfig
 	Positions         PositionsConfig
+	Kafka             KafkaConfig
 }
 
 type DBConfig struct {
@@ -35,6 +37,7 @@ type DBConfig struct {
 
 func LoadConfig() (Config, error) {
 	addr := getStringEnv("HTTP_ADDR", ":8080")
+	grpcAddr := getStringEnv("GRPC_ADDR", ":9091")
 
 	logLvl, err := getLogLevelEnv(
 		"LOG_LEVEL",
@@ -152,8 +155,14 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 
+	kafkaCfg, err := loadKafka()
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		Addr:              addr,
+		GRPCAddr:          grpcAddr,
 		LogLvl:            logLvl,
 		ShutdownTimeout:   shutdownTimeout,
 		ReadHeaderTimeout: readHeaderTimeout,
@@ -164,6 +173,7 @@ func LoadConfig() (Config, error) {
 		Telemetry:         telemetry,
 		Push:              push,
 		Positions:         positions,
+		Kafka:             kafkaCfg,
 		DB: DBConfig{
 			URL:             url,
 			MaxConns:        maxConns,

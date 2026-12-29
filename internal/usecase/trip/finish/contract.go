@@ -24,3 +24,13 @@ type txManager interface {
 type tripMetrics interface {
 	TripCompleted(ctx context.Context)
 }
+
+// tripEventPublisher публикует событие о завершении поездки (trip.events.v1).
+type tripEventPublisher interface {
+	TripCompleted(ctx context.Context, t trip.Trip) error
+}
+
+// tripStreamCloser закрывает открытые потоки WatchTripPositions при завершении поездки.
+type tripStreamCloser interface {
+	CloseTrip(tripID uuid.UUID)
+}

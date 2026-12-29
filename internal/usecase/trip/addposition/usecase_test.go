@@ -35,6 +35,14 @@ func newPos(tripID uuid.UUID) trip.Position {
 	return trip.Position{TripID: tripID, Coordinates: coords, RecordedAt: recordedAt}
 }
 
+type stubPositionStream struct {
+	published []trip.Position
+}
+
+func (s *stubPositionStream) Publish(pos trip.Position) {
+	s.published = append(s.published, pos)
+}
+
 func TestExecute_Success(t *testing.T) {
 	t.Parallel()
 
@@ -61,12 +69,18 @@ func TestExecute_Success(t *testing.T) {
 		metrics.EXPECT().PositionSaved(gomock.Any()),
 	)
 
-	got, err := addposition.New(tx, repo, requests, metrics, fixedNow).Execute(context.Background(), id, coords, recordedAt)
+	stream := &stubPositionStream{}
+	got, err := addposition.New(tx, repo, requests, metrics, fixedNow).
+		WithStream(stream).
+		Execute(context.Background(), id, coords, recordedAt)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 	if got != saved {
 		t.Errorf("got %+v, want %+v (с id из БД)", got, saved)
+	}
+	if len(stream.published) != 1 || stream.published[0] != saved {
+		t.Errorf("stream.published = %+v, want [%+v]", stream.published, saved)
 	}
 }
 

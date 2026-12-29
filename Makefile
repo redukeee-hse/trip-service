@@ -6,13 +6,19 @@ GOOSE := go tool goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)"
 
 .PHONY: generate run migrate migrate-down migrate-status db docker-build docker-run test test-integration lint mutation
 
-generate:
+BUF := $(CURDIR)/bin/buf
+
+$(BUF):
+	GOBIN=$(CURDIR)/bin go install github.com/bufbuild/buf/cmd/buf@v1.76.0
+
+generate: $(BUF)
 	go tool oapi-codegen \
 		-generate types,chi-server \
 		-package api \
 		-include-operation-ids createTrip,getTrip,finishTrip,createTripPosition,listTripPositions,health,ready \
 		-o internal/generated/api.gen.go \
 		contracts/openapi/trip-service.openapi.yaml
+	$(BUF) generate contracts/proto
 	go generate ./...
 
 run:
@@ -52,10 +58,10 @@ test:
 lint:
 	golangci-lint run ./...
 
-# Интеграционные тесты репозитория: PostgreSQL поднимается через testcontainers-go
-# (нужен запущенный Docker), миграции накатываются из migrations/.
+# Интеграционные тесты репозитория и Kafka-консьюмера: контейнеры поднимаются
+# через testcontainers-go (нужен запущенный Docker), миграции — из migrations/.
 test-integration:
-	go test -tags=integration -race -count=2 ./internal/repository/...
+	go test -tags=integration -race -count=1 ./internal/repository/... ./internal/consumer/...
 
 # Мутационное тестирование domain и usecase (задание со звёздочкой ЛР2).
 # gremlins меняет условия и арифметику, go-mutesting ещё и удаляет инструкции.

@@ -47,6 +47,14 @@ func activeTrip(id uuid.UUID) trip.Trip {
 	}
 }
 
+type stubStreamCloser struct {
+	closed []uuid.UUID
+}
+
+func (s *stubStreamCloser) CloseTrip(tripID uuid.UUID) {
+	s.closed = append(s.closed, tripID)
+}
+
 func TestUsecase_Execute_Success(t *testing.T) {
 	t.Parallel()
 
@@ -54,6 +62,7 @@ func TestUsecase_Execute_Success(t *testing.T) {
 	tx := NewMocktxManager(ctrl)
 	repo := NewMocktripRepository(ctrl)
 	metrics := NewMocktripMetrics(ctrl)
+	events := NewMocktripEventPublisher(ctrl)
 
 	id := uuid.New()
 	stored := activeTrip(id)
@@ -67,10 +76,17 @@ func TestUsecase_Execute_Success(t *testing.T) {
 	)
 	// Счётчик tripgo.trips.completed — ровно один раз на успешное завершение.
 	metrics.EXPECT().TripCompleted(gomock.Any()).Times(1)
+	events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 
-	got, err := finish.New(tx, repo, fixedClock, metrics, slog.New(slog.DiscardHandler)).Execute(context.Background(), id)
+	stream := &stubStreamCloser{}
+	got, err := finish.New(tx, repo, fixedClock, metrics, events, slog.New(slog.DiscardHandler)).
+		WithStream(stream).
+		Execute(context.Background(), id)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(stream.closed) != 1 || stream.closed[0] != id {
+		t.Errorf("stream.closed = %+v, want [%s]", stream.closed, id)
 	}
 
 	if got.Status != trip.StatusCompleted {
@@ -85,6 +101,38 @@ func TestUsecase_Execute_Success(t *testing.T) {
 	want.FinishedAt = got.FinishedAt
 	if got != want {
 		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestUsecase_Execute_EventPublishErrorStillSucceeds(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	tx := NewMocktxManager(ctrl)
+	repo := NewMocktripRepository(ctrl)
+	metrics := NewMocktripMetrics(ctrl)
+	events := NewMocktripEventPublisher(ctrl)
+
+	id := uuid.New()
+	stored := activeTrip(id)
+	from := trip.StatusActive
+
+	runInTx(tx)
+	gomock.InOrder(
+		repo.EXPECT().GetByIDForUpdate(gomock.Any(), id).Return(stored, nil),
+		repo.EXPECT().Finish(gomock.Any(), id, wantFinishedAt).Return(nil),
+		repo.EXPECT().AddStatusHistory(gomock.Any(), id, &from, trip.StatusCompleted).Return(nil),
+	)
+	metrics.EXPECT().TripCompleted(gomock.Any()).Times(1)
+	events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).Return(context.DeadlineExceeded).Times(1)
+
+	got, err := finish.New(tx, repo, fixedClock, metrics, events, slog.New(slog.DiscardHandler)).
+		Execute(context.Background(), id)
+	if err != nil {
+		t.Fatalf("event publish failure must not fail finish response, got err: %v", err)
+	}
+	if got.Status != trip.StatusCompleted {
+		t.Errorf("Status = %q, want %q", got.Status, trip.StatusCompleted)
 	}
 }
 
@@ -153,12 +201,13 @@ func TestUsecase_Execute_Errors(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			tx := NewMocktxManager(ctrl)
 			repo := NewMocktripRepository(ctrl)
-			// Без EXPECT: при ошибке счётчик трогать нельзя, строгий мок это проверит.
+			// Без EXPECT: при ошибке счётчик и события трогать нельзя, строгий мок это проверит.
 			metrics := NewMocktripMetrics(ctrl)
+			events := NewMocktripEventPublisher(ctrl)
 			id := uuid.New()
 			tt.setup(tx, repo, id)
 
-			got, err := finish.New(tx, repo, fixedClock, metrics, slog.New(slog.DiscardHandler)).Execute(context.Background(), id)
+			got, err := finish.New(tx, repo, fixedClock, metrics, events, slog.New(slog.DiscardHandler)).Execute(context.Background(), id)
 
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("err = %v, want errors.Is(%v)", err, tt.wantErr)

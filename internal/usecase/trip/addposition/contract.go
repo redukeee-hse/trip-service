@@ -27,3 +27,7 @@ type positionRequests interface {
 type positionMetrics interface {
 	PositionSaved(ctx context.Context)
 }
+
+type positionBroadcaster interface {
+	Publish(pos trip.Position)
+}
